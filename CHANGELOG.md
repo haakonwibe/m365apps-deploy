@@ -18,6 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [Office CSP status codes](https://learn.microsoft.com/windows/client-management/mdm/office-csp#status-code);
   17005, 17006, 17007 and 17100 are new. Content missing from the CDN is
   17004.
+- **`CompanyName` was documented as setting Office's Account pane.** It
+  does not. Office copies it to each user's
+  `HKCU\Software\Microsoft\Office\Common\UserInfo\Company`, and Word
+  fills it in as the *Company* property of new documents, so it travels
+  with files users share. `docs/customization.md` now says so and how to
+  check a device.
 
 ### Added
 
