@@ -97,9 +97,7 @@ try {
     if (-not $SkipPrerequisiteChecks) {
         $prereq = Invoke-ODTPrerequisiteChecks
         foreach ($r in $prereq.Results) {
-            $severity = if ($r.Passed) { 1 } else { 3 }
-            $status = if ($r.Passed) { 'PASS' } else { 'FAIL' }
-            Write-ODTLog -Message ("Prerequisite {0}: {1} - {2}" -f $r.CheckName, $status, $r.Details) -Severity $severity -Component $ScriptName -LogFile $LogFile -LogPath $LogPath
+            Write-ODTLog -Message ("Prerequisite {0}: {1} - {2}" -f $r.CheckName, $r.Status, $r.Details) -Severity $r.Severity -Component $ScriptName -LogFile $LogFile -LogPath $LogPath
         }
         if (-not $prereq.AllPassed) { throw $prereq.Summary }
     }

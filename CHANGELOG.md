@@ -38,6 +38,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A pending reboot no longer blocks an install or uninstall.** It is
+  logged as `Prerequisite PendingReboot: WARN` at severity 2 and the run
+  continues. Office's installer has no documented need for a reboot-clean
+  machine, and Windows servicing can keep the reboot indicators set for the whole
+  of ESP, so the check was failing Office installs over a Windows reboot.
+  Elevation and disk space still block. Prerequisite results now carry a
+  `Status` (`PASS` / `WARN` / `FAIL`) and `Severity`, so every script logs
+  them identically, and the aggregate result gains `Warnings`.
 - **One exit-code table.** The log message, the success decision and the
   retry decision for each code now come from a single table in
   `ODTInvoke.psm1`. `Get-ODTExitCodeResult` gains a `Retryable` field,

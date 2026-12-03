@@ -660,8 +660,10 @@ For every `Install-*.ps1`:
 2b. Log payload staging time      (CreationTimeUtc of $PSScriptRoot - how long
                                    IME held the content before running us)
 3.  Invoke-ODTPrerequisiteChecks  (Elevation, PendingReboot, DiskSpace -
-                                   see "Concurrency is delegated to ODT"
-                                   below; there is no NoRunningSetup check)
+                                   PendingReboot only warns, see "A pending
+                                   reboot is reported, not enforced"; there
+                                   is no NoRunningSetup check, see
+                                   "Concurrency is delegated to ODT")
 4.  Product-specific validation
     - M365 Apps: none (no dependency)
     - Visio/Project: require O365ProPlusRetail installed + matching channel/arch
@@ -740,6 +742,25 @@ process list. Reasons:
 Principle: don't replicate checks that the underlying tool already
 does better. Trust ODT's concurrency handling, and react to the exit
 code it returns.
+
+### A pending reboot is reported, not enforced
+
+`Test-PendingReboot` still reads the CBS `RebootPending` and Windows
+Update `RebootRequired` keys, but `Invoke-ODTPrerequisiteChecks` logs a
+hit as `WARN` (severity 2) and does not block. Office's installer has no
+documented need for a reboot-clean machine, while Windows servicing can
+leave those keys set for the whole of ESP, because the device reboots
+only when ESP finishes. Blocking on them turned a pending Windows reboot
+into a failed Office install. As a warning it still explains a later
+failure if one follows.
+
+The blocking policy is one list in `ODTPrerequisites.psm1`
+(`$script:AdvisoryChecks`). The checks report what they found, and the
+aggregator gives each result a `Status` (`PASS` / `WARN` / `FAIL`) and
+the `Severity` to log it at, so every script logs prerequisites the
+same way. There is deliberately no switch to make a pending reboot
+blocking again: no script exposed one, and nothing in the install
+depends on it.
 
 ## Uninstall-flow sequence
 

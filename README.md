@@ -62,8 +62,8 @@ assembling and reconciling several for every new tenant.
 - 🪵 **CMTrace-compatible logs** — every script, session-header to
   footer, severity 1/2/3, PID, user context, and source-line trace.
 - 🔁 **Rotation** at 10 MB; old log becomes `.log.old`.
-- ✅ **Pre-flight checks** — elevation, pending reboot, disk space.
-  Concurrency is delegated to ODT's own mutex; when another install
+- ✅ **Pre-flight checks** — elevation and disk space block the run; a
+  pending reboot is logged as a warning. Concurrency is delegated to ODT's own mutex; when another install
   holds it (exit 1618 or 17003) the script waits and retries twice
   before handing the code back to Intune.
 - 🔍 **Authoritative detection** — no DisplayName scans; reads the

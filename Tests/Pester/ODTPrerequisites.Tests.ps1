@@ -116,6 +116,60 @@ Describe 'Invoke-ODTPrerequisiteChecks' {
         }
     }
 
+    It 'reports a pending reboot as WARN at severity 2 and does not block' {
+        InModuleScope ODTPrerequisites {
+            Mock Test-RunningAsElevated { [pscustomobject]@{ CheckName='Elevation'; Passed=$true; Details='ok' } }
+            Mock Test-PendingReboot     { [pscustomobject]@{ CheckName='PendingReboot'; Passed=$false; Details='Pending reboot indicators: CBS RebootPending' } }
+            Mock Test-FreeDiskSpace     { [pscustomobject]@{ CheckName='DiskSpace'; Passed=$true; Details='ok' } }
+
+            $agg = Invoke-ODTPrerequisiteChecks
+            $agg.AllPassed | Should -BeTrue
+            $agg.Warnings  | Should -Be @('PendingReboot')
+            $agg.Summary   | Should -Be 'Prerequisite checks passed with warnings: PendingReboot'
+
+            $reboot = $agg.Results | Where-Object CheckName -eq 'PendingReboot'
+            $reboot.Status   | Should -Be 'WARN'
+            $reboot.Severity | Should -Be 2
+            $reboot.Details  | Should -Be 'Pending reboot indicators: CBS RebootPending. Advisory only, not blocking.'
+        }
+    }
+
+    It 'still blocks on a failed blocking check when a reboot is also pending, and names only the blocker' {
+        InModuleScope ODTPrerequisites {
+            Mock Test-RunningAsElevated { [pscustomobject]@{ CheckName='Elevation'; Passed=$true; Details='ok' } }
+            Mock Test-PendingReboot     { [pscustomobject]@{ CheckName='PendingReboot'; Passed=$false; Details='Pending reboot indicators: CBS RebootPending' } }
+            Mock Test-FreeDiskSpace     { [pscustomobject]@{ CheckName='DiskSpace'; Passed=$false; Details='too small' } }
+
+            $agg = Invoke-ODTPrerequisiteChecks
+            $agg.AllPassed | Should -BeFalse
+            $agg.Summary   | Should -Be 'Prerequisite checks failed: DiskSpace'
+            ($agg.Results | Where-Object CheckName -eq 'DiskSpace').Status   | Should -Be 'FAIL'
+            ($agg.Results | Where-Object CheckName -eq 'DiskSpace').Severity | Should -Be 3
+        }
+    }
+
+    It 'gives every result a Status and Severity the scripts can log directly' {
+        InModuleScope ODTPrerequisites {
+            Mock Test-RunningAsElevated { [pscustomobject]@{ CheckName='Elevation'; Passed=$true; Details='ok' } }
+            Mock Test-PendingReboot     { [pscustomobject]@{ CheckName='PendingReboot'; Passed=$true; Details='ok' } }
+            Mock Test-FreeDiskSpace     { [pscustomobject]@{ CheckName='DiskSpace'; Passed=$true; Details='ok' } }
+
+            $agg = Invoke-ODTPrerequisiteChecks
+            $agg.Summary | Should -Be 'All prerequisite checks passed.'
+            @($agg.Warnings).Count | Should -Be 0
+            foreach ($r in $agg.Results) {
+                $r.Status   | Should -Be 'PASS'
+                $r.Severity | Should -Be 1
+            }
+        }
+    }
+
+    It 'treats only PendingReboot as advisory' {
+        InModuleScope ODTPrerequisites {
+            $script:AdvisoryChecks | Should -Be @('PendingReboot')
+        }
+    }
+
     It 'does not include a NoRunningSetup check (concurrency is delegated to ODT via exit codes)' {
         InModuleScope ODTPrerequisites {
             Mock Test-RunningAsElevated { [pscustomobject]@{ CheckName='Elevation'; Passed=$true; Details='ok' } }
@@ -126,5 +180,25 @@ Describe 'Invoke-ODTPrerequisiteChecks' {
             $agg.Results.CheckName | Should -Not -Contain 'NoRunningSetup'
             ($agg.Results).Count   | Should -Be 3
         }
+    }
+}
+
+Describe 'Entry scripts log prerequisites with the Status and Severity the module assigns' {
+    # A script that derived PASS / FAIL from .Passed itself would log a pending
+    # reboot as a severity-3 FAIL and then carry on, which reads like a bug.
+
+    BeforeDiscovery {
+        $root = Resolve-Path -Path (Join-Path -Path $PSScriptRoot -ChildPath '..\..')
+        $script:EntryScripts = foreach ($product in 'M365Apps', 'Visio', 'Project', 'LanguagePacks') {
+            Get-ChildItem -LiteralPath (Join-Path $root $product) -File |
+                Where-Object { $_.Name -like 'Install-*.ps1' -or $_.Name -like 'Uninstall-*.ps1' } |
+                ForEach-Object { @{ Name = $_.Name; Path = $_.FullName } }
+        }
+    }
+
+    It '<Name> logs $r.Status at $r.Severity' -ForEach $script:EntryScripts {
+        $text = Get-Content -LiteralPath $Path -Raw
+        $text | Should -Match ([regex]::Escape('-f $r.CheckName, $r.Status, $r.Details) -Severity $r.Severity'))
+        $text | Should -Not -Match "else \{ 'FAIL' \}"
     }
 }
