@@ -17,6 +17,17 @@
 
 Set-StrictMode -Version Latest
 
+# Checks whose failure is logged as WARN instead of stopping the run. The
+# checks themselves still report what they found; Invoke-ODTPrerequisiteChecks
+# decides what blocks.
+#
+# PendingReboot is advisory because Office's installer has no documented need
+# for a reboot-clean machine, while Windows servicing can leave the indicators
+# set for the whole of ESP (the device reboots only when ESP finishes). Blocking
+# on it turned a pending Windows reboot into a failed Office install. As a WARN
+# line it still explains a later failure if one follows.
+$script:AdvisoryChecks = @('PendingReboot')
+
 # Private helper: probe the 64-bit registry view for the existence of a
 # subkey. Intune Management Extension is a 32-bit binary, so default
 # HKLM:\SOFTWARE access from a script it launches gets redirected to
@@ -95,9 +106,12 @@ function Test-RunningAsElevated {
 function Test-PendingReboot {
 <#
 .SYNOPSIS
-    Check whether Windows has a pending reboot that could derail the install.
+    Check whether Windows has a pending reboot.
 
 .DESCRIPTION
+    Reports the finding as Passed = $false; Invoke-ODTPrerequisiteChecks then
+    logs it as WARN rather than stopping the run (see $script:AdvisoryChecks).
+
     Inspects two registry locations that Microsoft documents as authoritative
     "servicing is waiting for a reboot" indicators:
 
@@ -177,8 +191,13 @@ function Invoke-ODTPrerequisiteChecks {
 
 .OUTPUTS
     PSCustomObject with properties:
-        AllPassed [bool]
-        Results   [pscustomobject[]]  - one per individual check
+        AllPassed [bool]              - no blocking check failed; WARN results
+                                        do not count against it
+        Results   [pscustomobject[]]  - one per individual check, each with
+                                        Status ('PASS' / 'WARN' / 'FAIL') and
+                                        the CMTrace Severity (1 / 2 / 3) to log
+                                        it at
+        Warnings  [string[]]          - names of the checks reported as WARN
         Summary   [string]            - human-readable summary
 #>
     [CmdletBinding()]
@@ -204,15 +223,31 @@ function Invoke-ODTPrerequisiteChecks {
     $results += Test-PendingReboot
     $results += Test-FreeDiskSpace -MinimumFreeGB $MinimumFreeGB
 
-    $allPassed = -not ($results | Where-Object { -not $_.Passed })
+    # Status and Severity are decided here, not by the checks, so every script
+    # logs a result the same way and the blocking policy lives in one place.
+    foreach ($r in $results) {
+        $status = if ($r.Passed) { 'PASS' }
+                  elseif ($r.CheckName -in $script:AdvisoryChecks) { 'WARN' }
+                  else { 'FAIL' }
+        $severity = switch ($status) { 'PASS' { 1 } 'WARN' { 2 } default { 3 } }
+        if ($status -eq 'WARN') {
+            $r.Details = '{0}. Advisory only, not blocking.' -f ([string]$r.Details).TrimEnd('.')
+        }
+        $r | Add-Member -NotePropertyName Status   -NotePropertyValue $status   -Force
+        $r | Add-Member -NotePropertyName Severity -NotePropertyValue $severity -Force
+    }
 
-    $failedNames = $results | Where-Object { -not $_.Passed } | ForEach-Object { $_.CheckName }
-    $summary = if ($allPassed) { 'All prerequisite checks passed.' }
-               else { ("Prerequisite checks failed: {0}" -f ($failedNames -join ', ')) }
+    $failedNames  = @($results | Where-Object { $_.Status -eq 'FAIL' } | ForEach-Object { $_.CheckName })
+    $warningNames = @($results | Where-Object { $_.Status -eq 'WARN' } | ForEach-Object { $_.CheckName })
+
+    $summary = if ($failedNames.Count -gt 0) { 'Prerequisite checks failed: {0}' -f ($failedNames -join ', ') }
+               elseif ($warningNames.Count -gt 0) { 'Prerequisite checks passed with warnings: {0}' -f ($warningNames -join ', ') }
+               else { 'All prerequisite checks passed.' }
 
     [pscustomobject]@{
-        AllPassed = [bool]$allPassed
+        AllPassed = ($failedNames.Count -eq 0)
         Results   = $results
+        Warnings  = $warningNames
         Summary   = $summary
     }
 }
