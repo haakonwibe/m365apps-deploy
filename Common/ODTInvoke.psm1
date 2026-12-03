@@ -103,6 +103,15 @@ $script:ODTExitCodes = @{
                Message   = 'Click-to-Run requires a Remove Installation clean-up first (ERROR_REMOVE_INSTALLATION_NEEDED).' }
     17100 = @{ Succeeded = $false; Retryable = $false; Summary = $null
                Message   = 'The Click-to-Run client rejected its command line (ERROR_HANDLING_COMMAND_LINE).' }
+
+    # Toolkit-defined, deliberately outside the Windows Installer and
+    # Click-to-Run ranges so it is never mistaken for one of theirs. 60008 is
+    # also what PSAppDeployToolkit uses for "the toolkit failed to load".
+    # Raised only by the bootstrap block at the top of every Install-* /
+    # Uninstall-* script, which by definition runs without this module; the row
+    # is here so the code is documented in one place with all the others.
+    60008 = @{ Succeeded = $false; Retryable = $false; Summary = 'Failed (toolkit could not load).'
+               Message   = 'The script could not load its Common\ modules and stopped before changing anything. Its log (or %TEMP% when the log folder is not writable) has one line naming the module and the error.' }
 }
 
 # Private: the table row for a code, or $null when the code is not in it.

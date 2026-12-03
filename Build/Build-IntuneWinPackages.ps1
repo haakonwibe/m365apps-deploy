@@ -340,8 +340,8 @@ __PROGRAM_ROW_UNINSTALL__
 | Device restart behaviour | Determine behaviour based on return codes |
 
 ## 3. Return codes
-Start from the Intune default list, then **add `17003` as Retry and
-`17002` as Failed**.
+Start from the Intune default list, then **add `17003` as Retry, and
+`17002` and `60008` as Failed**.
 
 - `17003` means another Click-to-Run operation was running (a sibling
   install, or Office updating itself). The script already retries it
@@ -349,6 +349,8 @@ Start from the Intune default list, then **add `17003` as Retry and
   over if the other operation runs longer than that.
 - `17002` is how this toolkit reports "setup.exe returned 0 but the
   product is not actually installed" silent-failure detection.
+- `60008` means the script could not load its `Common\` modules. It
+  writes one line saying why to its log (or `%TEMP%`) before exiting.
 
 | Return code | Code type |
 |-------------|-----------|
@@ -360,6 +362,7 @@ Start from the Intune default list, then **add `17003` as Retry and
 | 17003 | Retry |
 | 1603  | Failed |
 | 17002 | Failed |
+| 60008 | Failed |
 
 ## 4. Requirements
 | Field | Value |

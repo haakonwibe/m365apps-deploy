@@ -71,6 +71,9 @@ assembling and reconciling several for every new tenant.
 - 🧪 **Catches ODT silent failures** — post-install registry verification
   turns "`setup.exe` returned 0 but nothing installed" into a loud
   `17002` exit.
+- 🛟 **A log line even when the toolkit cannot load** — a missing or
+  damaged `Common\` module produces one CMTrace line saying why and exit
+  `60008`, instead of a bare exit 1 with no log.
 - 🌍 **Language matrix validation** — rejects unsupported
   `(LanguageID, TargetProduct)` combos before ODT sees them.
 - 🎁 **Add-on friendly** — Visio and Project install only on top of an

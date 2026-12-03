@@ -31,6 +31,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the generated `*-IntuneConfig.md` now lists `17003` as **Retry** so
   Intune takes over from there. Every setup.exe call gets this,
   including the consumer-Office removal pass and the uninstall scripts.
+- **A log line, and exit 60008, when the toolkit cannot load.** A
+  missing or damaged `Common\` module used to kill a script with
+  PowerShell's exit code 1 and no log at all. Every install and uninstall
+  script now loads `Common\` through an identical bootstrap block that,
+  on failure, appends one CMTrace line to its usual log (or `%TEMP%`)
+  naming the module, the error, the modules present and the PowerShell
+  language mode, then exits `60008`. The code sits outside the Windows
+  Installer and Click-to-Run ranges; the generated `*-IntuneConfig.md`
+  lists it as Failed. A new test keeps the eight copies identical and
+  runs each script for real under Windows PowerShell 5.1 with `Common\`
+  missing and with one module broken. See "No log at all" in
+  `docs/troubleshooting.md`.
 - **Progress lines in every product log.** Only `Install-M365Apps.ps1`
   passed a log callback to `Invoke-ODTSetup`, so the Visio, Project,
   language-pack and uninstall logs had no progress lines. All nine call

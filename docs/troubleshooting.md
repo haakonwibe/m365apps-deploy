@@ -137,6 +137,7 @@ filter by severity or component rather than reading top-to-bottom.
 | 17002| ODT reported a failure during install/uninstall — see ODT logs                                       |
 | 17003| Another Click-to-Run operation is running — the script retries twice, then Intune retries            |
 | 17004| Product or language not available on the Office CDN, or a failed signature check                     |
+| 60008| Toolkit-defined: the script could not load its `Common\` modules — see the next section              |
 
 The 17xxx meanings follow Microsoft's
 [Office CSP status codes](https://learn.microsoft.com/windows/client-management/mdm/office-csp#status-code).
@@ -145,6 +146,43 @@ is not. Microsoft lists content missing from the CDN under 17004.
 
 The Install / Uninstall scripts translate these into human-readable
 messages before writing them to the product log.
+
+## No log at all, or exit 60008 "Toolkit failed to load"
+
+Every script loads its shared modules from `Common\` before it can write
+a normal log. If that fails, the script appends **one** severity-3 line
+to its usual log and exits **60008**:
+
+```
+Toolkit failed to load; exiting 60008. Could not import 'ODTInvoke' from 'C:\...\Common': <error> | Modules present there: ODTLogging.psm1, ... | PowerShell 5.1.26100.1, FullLanguage language mode.
+```
+
+If the log folder cannot be written either, the line goes to the same
+file name under `%TEMP%` instead (for SYSTEM: `C:\Windows\Temp`).
+
+Read the line left to right:
+
+- **Which module, and the error.** A parse error names a damaged file; a
+  "not found" error with `Modules present there: <none>` means
+  `Common\` never arrived.
+- **`Modules present there`.** A short list means the package is
+  incomplete: rebuild it and check that `Build\Staging\<Product>\Common\`
+  holds every `.psm1` before running IntuneWinAppUtil. A complete list
+  with a load error points at something on the device, typically
+  antivirus quarantining or locking one file; check its detection
+  history for the path shown. Microsoft recommends excluding
+  `C:\Windows\IMECache` from antimalware scanning for exactly this
+  reason ([Troubleshoot Win32 app issues](https://learn.microsoft.com/intune/app-management/deployment/troubleshoot-win32#troubleshooting-app-issues-by-using-logs)).
+- **Language mode.** Anything other than `FullLanguage` means WDAC or
+  AppLocker is constraining PowerShell, which the toolkit does not
+  support. Allow the package's scripts, or sign them.
+
+If Intune reports a failure and there is **no line at all**, neither in
+the product log nor under `%TEMP%`, the script never reached its first
+statement. Look at `C:\ProgramData\Microsoft\IntuneManagementExtension\Logs\AppWorkload.log`
+for the install command line and the process exit code: usually an
+install command that points at the wrong script name, or a payload that
+IME failed to extract.
 
 ## "setup.exe returned 0 but the product is not installed"
 

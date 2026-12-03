@@ -268,9 +268,18 @@ Describe 'Invoke-ProductStaging carries the whole Common surface' {
     It 'stages a Common surface the install script can actually load' {
         # Every module Install-M365Apps.ps1 imports must be present in the
         # staged Common\, because that is the only copy a client ever sees.
-        $installSource = Get-Content -LiteralPath (Join-Path $script:RepoRoot 'M365Apps\Install-M365Apps.ps1') -Raw
-        $imported = [regex]::Matches($installSource, "Join-Path\s+\`$commonPath\s+'([^']+\.psm1)'") |
-            ForEach-Object { $_.Groups[1].Value }
+        # The script lists them in $RequiredModules for its bootstrap block;
+        # read that through the AST so the test sees what the script loads.
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $script:RepoRoot 'M365Apps\Install-M365Apps.ps1'), [ref]$null, [ref]$null)
+        $assignment = $ast.FindAll({
+            param($node)
+            $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+            $node.Left.Extent.Text -eq '$RequiredModules'
+        }, $true) | Select-Object -First 1
+        $imported = @($assignment.Right.FindAll({
+            param($node) $node -is [System.Management.Automation.Language.StringConstantExpressionAst]
+        }, $true) | ForEach-Object { '{0}.psm1' -f $_.Value })
         @($imported).Count | Should -BeGreaterThan 0
 
         foreach ($module in $imported) {

@@ -67,19 +67,75 @@ if (-not $PSBoundParameters.ContainsKey('ConfigurationFile') -and [string]::IsNu
     $ConfigurationFile = Join-Path -Path $PSScriptRoot -ChildPath 'Configurations\project-base.xml'
 }
 
-# Locate Common/: $PSScriptRoot\Common when deployed by Intune or run from a
-# staged test folder (Build\Staging\<Product>\). Otherwise fall
-# back to the sibling ..\Common next to the product folder in the repo.
+# Common\ modules this script needs, in load order. The only part of the
+# bootstrap that differs between scripts, so it sits outside the shared
+# block below.
+$RequiredModules = @(
+    'ODTLogging'
+    'ODTVersion'
+    'ODTPrerequisites'
+    'ODTOfficeState'
+    'ODTInvoke'
+)
+
+#region Bootstrap - identical in every Install-* / Uninstall-* script
+# Locate Common\: $PSScriptRoot\Common when deployed by Intune or run from a
+# staged test folder (Build\Staging\<Product>\). Otherwise fall back to the
+# sibling ..\Common next to the product folder in the repo.
+#
+# If a module will not load there is no Write-ODTLog yet, and the script would
+# die with PowerShell's own exit code 1 and no log at all. Instead it appends
+# one CMTrace line saying why to its usual log (or to %TEMP% when that cannot
+# be written) and exits 60008. Built-in cmdlets only: nothing in here may
+# depend on the modules it is loading.
+#
+# Tests\Pester\BootstrapFallback.Tests.ps1 keeps this block identical in every
+# script and runs it for real under Windows PowerShell 5.1.
 $commonPath = if (Test-Path -LiteralPath (Join-Path -Path $PSScriptRoot -ChildPath 'Common')) {
     Join-Path -Path $PSScriptRoot -ChildPath 'Common'
 } else {
     Join-Path -Path (Split-Path -Path $PSScriptRoot -Parent) -ChildPath 'Common'
 }
-Import-Module (Join-Path $commonPath 'ODTLogging.psm1')       -Force
-Import-Module (Join-Path $commonPath 'ODTVersion.psm1')       -Force
-Import-Module (Join-Path $commonPath 'ODTPrerequisites.psm1') -Force
-Import-Module (Join-Path $commonPath 'ODTOfficeState.psm1')   -Force
-Import-Module (Join-Path $commonPath 'ODTInvoke.psm1')        -Force
+$bootstrapModule = $null
+try {
+    foreach ($bootstrapModule in $RequiredModules) {
+        Import-Module (Join-Path -Path $commonPath -ChildPath "$bootstrapModule.psm1") -Force -ErrorAction Stop
+    }
+}
+catch {
+    $bootstrapError = $_
+    # Nothing in here may stop the script reaching 'exit 60008'.
+    try {
+        $bootstrapPresent = @(Get-ChildItem -LiteralPath $commonPath -Filter '*.psm1' -File -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.Name })
+        $bootstrapPresentText = if ($bootstrapPresent.Count -gt 0) { $bootstrapPresent -join ', ' } else { '<none>' }
+        $bootstrapMessage = ("Toolkit failed to load; exiting 60008. Could not import '{0}' from '{1}': {2} " +
+            "| Modules present there: {3} | PowerShell {4}, {5} language mode.") -f
+            $bootstrapModule, $commonPath, ($bootstrapError.Exception.Message -replace '\s*[\r\n]+\s*', ' '),
+            $bootstrapPresentText, $PSVersionTable.PSVersion, $ExecutionContext.SessionState.LanguageMode
+
+        $bootstrapNow  = Get-Date
+        $bootstrapBias = [int]($bootstrapNow - $bootstrapNow.ToUniversalTime()).TotalMinutes
+        $bootstrapFile = if ($PSCommandPath) { Split-Path -Path $PSCommandPath -Leaf } else { 'unknown' }
+        $bootstrapLine = '<![LOG[{0}]LOG]!><time="{1}{2}" date="{3}" component="{4}" context="{5}" type="3" thread="{6}" file="{7}">' -f
+            $bootstrapMessage, $bootstrapNow.ToString('HH:mm:ss.fff'), ('{0:+#;-#;+0}' -f $bootstrapBias),
+            $bootstrapNow.ToString('MM-dd-yyyy'), $ScriptName, ('{0}\{1}' -f $env:USERDOMAIN, $env:USERNAME), $PID, $bootstrapFile
+
+        foreach ($bootstrapDir in @($LogPath, $env:TEMP)) {
+            if ([string]::IsNullOrWhiteSpace($bootstrapDir)) { continue }
+            try {
+                $null = New-Item -Path $bootstrapDir -ItemType Directory -Force -ErrorAction Stop
+                Add-Content -LiteralPath (Join-Path -Path $bootstrapDir -ChildPath $LogFile) -Value $bootstrapLine -Encoding UTF8 -ErrorAction Stop
+                break
+            }
+            catch { }
+        }
+        Write-Warning $bootstrapMessage
+    }
+    catch { }
+    exit 60008
+}
+#endregion Bootstrap
 
 $ScriptVersion = Get-ToolkitVersion
 

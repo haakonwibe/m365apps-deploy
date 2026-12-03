@@ -106,8 +106,10 @@ In the Microsoft Intune admin center
 9. **Return codes**: leave the defaults (0, 1707 success; 3010 soft reboot;
    1641 hard reboot; 1618 retry). Add `17003` as **Retry** (another
    Click-to-Run operation was still running after the script's own two
-   retries) and `17002` as a **failed** code so silent-failure detection
-   in our scripts propagates correctly.
+   retries), `17002` as a **failed** code so silent-failure detection
+   in our scripts propagates correctly, and `60008` as **failed** (the
+   script could not load its `Common\` modules; see
+   [troubleshooting](troubleshooting.md#no-log-at-all-or-exit-60008-toolkit-failed-to-load)).
 10. **Requirement rules**:
     - Operating system architecture: **64-bit**
     - Minimum OS: **Windows 10 21H2** (or your org's baseline)

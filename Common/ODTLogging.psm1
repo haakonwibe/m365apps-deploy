@@ -382,6 +382,7 @@ function Stop-ODTLogSession {
         1618  { 'Failed (another install in progress).' }
         17002 { 'Failed (ODT reported failure).' }
         17003 { 'Failed (another Click-to-Run operation in progress).' }
+        60008 { 'Failed (toolkit could not load).' }
         default { "Failed (exit code $ExitCode)." }
     }
     $severity = if ($ExitCode -in 0, 3010, 1641) { 1 } else { 3 }

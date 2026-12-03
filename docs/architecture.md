@@ -235,19 +235,42 @@ importable on its own, keeps the Pester suite able to import one module
 without dragging in the rest, and keeps staging a flat wildcard copy.
 
 Where it costs a little duplication we pay it deliberately and say so at the
-site — `ODTLogging.psm1` keeps its own copy of the exit-code mapping, and
-`ODTInvoke.psm1` keeps its own Registry64 accessor rather than reaching into
-`ODTOfficeState.psm1`.
+site — `ODTLogging.psm1` keeps its own copy of the exit-code mapping (a
+test pins it to the table in `ODTInvoke.psm1`), and `ODTInvoke.psm1` keeps
+its own Registry64 accessor rather than reaching into `ODTOfficeState.psm1`.
 
 The same invariant is why `Invoke-ODTSetup` takes a `-ProgressCallback`
 scriptblock instead of importing `ODTLogging` and writing lines itself: a
 scriptblock executes in the session state it was *defined* in, so a callback
 authored in `Install-M365Apps.ps1` resolves `Write-ODTLog` and the caller's
 log target with no coupling at all. Every install and uninstall script
-passes one, because progress lines and retry notices both arrive through it;
-a call without it would retry silently. Corollary: the callback must be authored
-in the caller. One built with `[scriptblock]::Create()` inside the module
-would run in module scope, where `Write-ODTLog` is invisible.
+passes one, because progress lines and retry notices both arrive through
+it; a call without it would retry silently. Corollary: the callback must be
+authored in the caller. One built with `[scriptblock]::Create()` inside the
+module would run in module scope, where `Write-ODTLog` is invisible.
+
+### The bootstrap block is copied on purpose
+
+Every `Install-*` / `Uninstall-*` script opens with the same
+`#region Bootstrap` block: locate `Common\`, import the modules named in the
+script's own `$RequiredModules`, and if any import fails, append one CMTrace
+line to the script's log (or `%TEMP%`) and `exit 60008`. Without it a
+missing or damaged module killed the script with PowerShell's exit code 1
+and no log at all.
+
+The block cannot live in a module, because it has to work when the modules
+do not load, so it is copied into all eight scripts. It uses built-in
+cmdlets only. `Tests\Pester\BootstrapFallback.Tests.ps1` makes the copies
+safe: it fails if they differ by a byte, if any script imports `Common\`
+outside the block, or if the block calls anything but a short list of
+built-ins, and it runs every script for real under Windows PowerShell 5.1
+with `Common\` missing and with one module broken.
+
+60008 is deliberately outside the Windows Installer (16xx) and Click-to-Run
+(17xxx) ranges, so it can never be mistaken for one of theirs;
+PSAppDeployToolkit uses the same code for the same situation. The
+generated `*-IntuneConfig.md` lists it as **Failed** so the Win32 app
+reports it explicitly.
 
 ### 8. In-flight install progress sampling
 
@@ -655,7 +678,9 @@ and stay gitignored. Everything else is committed text.
 For every `Install-*.ps1`:
 
 ```
-1.  Import Common/ modules
+1.  Bootstrap: import Common/     ($RequiredModules; on failure one CMTrace
+                                   line and exit 60008 - see "The bootstrap
+                                   block is copied on purpose")
 2.  Start-ODTLogSession
 2b. Log payload staging time      (CreationTimeUtc of $PSScriptRoot - how long
                                    IME held the content before running us)
@@ -864,6 +889,7 @@ Office.
 | 17003  | Another Click-to-Run operation running — retried twice in-script | Retry                       |
 | 1603   | Fatal install failure (generic) — we map unexpected errors here  | Mark as failed              |
 | 17002  | ODT reported a failure, including silent-failure post-checks     | Mark as failed              |
+| 60008  | Toolkit-defined: `Common\` could not be loaded                   | Mark as failed              |
 | others | Forwarded from ODT as-is                                         | Interpreted by Intune       |
 
 ## Running the tests
