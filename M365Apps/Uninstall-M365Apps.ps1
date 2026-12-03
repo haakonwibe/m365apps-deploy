@@ -147,6 +147,15 @@ Write-ODTLog -Message ("Invocation context: PSScriptRoot='{0}' PSCommandPath='{1
 $modeLabel = if ($RemoveAll) { 'NUCLEAR (-RemoveAll): full C2R stack including Visio / Project' } else { 'SURGICAL (default): O365ProPlusRetail + LanguagePack only' }
 Write-ODTLog -Message ("Uninstall mode: {0}" -f $modeLabel) -Component $ScriptName -LogFile $LogFile -LogPath $LogPath
 
+# setup.exe progress lines and retry notices arrive through this callback.
+# Authored here, not inside ODTInvoke: a scriptblock runs in the session state
+# it was defined in, so this one can see Write-ODTLog while the module stays
+# free of any dependency on ODTLogging.
+$progressCallback = {
+    param($line, $severity)
+    Write-ODTLog -Message $line -Severity $severity -Component $ScriptName -LogFile $LogFile -LogPath $LogPath
+}
+
 $exit    = 0
 $summary = 'Uninstall succeeded.'
 
@@ -177,7 +186,8 @@ try {
     Write-ODTLog -Message ("Using setup.exe: {0}" -f $setupPath) -Component $ScriptName -LogFile $LogFile -LogPath $LogPath
 
     Write-ODTLog -Message 'Starting setup.exe /configure (removal).' -Component $ScriptName -LogFile $LogFile -LogPath $LogPath
-    $result = Invoke-ODTSetup -SetupExePath $setupPath -ConfigurationPath $configPath
+    $result = Invoke-ODTSetup -SetupExePath $setupPath -ConfigurationPath $configPath `
+                              -ProgressCallback $progressCallback
 
     $severity = if ($result.Success) { 1 } else { 3 }
     Write-ODTLog -Message ("setup.exe exit: {0} ({1}s). {2}" -f $result.ExitCode, $result.DurationSeconds, $result.Message) -Severity $severity -Component $ScriptName -LogFile $LogFile -LogPath $LogPath

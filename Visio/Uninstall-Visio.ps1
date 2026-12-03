@@ -94,6 +94,15 @@ Start-ODTLogSession -ScriptName $ScriptName -ScriptVersion $ScriptVersion -Param
 # further into the script).
 Write-ODTLog -Message ("Invocation context: PSScriptRoot='{0}' PSCommandPath='{1}' Resolved SetupExePath='{2}'" -f $PSScriptRoot, $PSCommandPath, $SetupExePath) -Component $ScriptName -LogFile $LogFile -LogPath $LogPath
 
+# setup.exe progress lines and retry notices arrive through this callback.
+# Authored here, not inside ODTInvoke: a scriptblock runs in the session state
+# it was defined in, so this one can see Write-ODTLog while the module stays
+# free of any dependency on ODTLogging.
+$progressCallback = {
+    param($line, $severity)
+    Write-ODTLog -Message $line -Severity $severity -Component $ScriptName -LogFile $LogFile -LogPath $LogPath
+}
+
 $exit    = 0
 $summary = 'Uninstall succeeded.'
 
@@ -119,7 +128,8 @@ try {
     $setupPath = Resolve-ODTSetupPath -SetupExePath $SetupExePath -UseEvergreen:$UseEvergreenSetup
 
     Write-ODTLog -Message 'Starting setup.exe /configure (removal).' -Component $ScriptName -LogFile $LogFile -LogPath $LogPath
-    $result = Invoke-ODTSetup -SetupExePath $setupPath -ConfigurationPath $configPath
+    $result = Invoke-ODTSetup -SetupExePath $setupPath -ConfigurationPath $configPath `
+                              -ProgressCallback $progressCallback
 
     $severity = if ($result.Success) { 1 } else { 3 }
     Write-ODTLog -Message ("setup.exe exit: {0} ({1}s). {2}" -f $result.ExitCode, $result.DurationSeconds, $result.Message) -Severity $severity -Component $ScriptName -LogFile $LogFile -LogPath $LogPath

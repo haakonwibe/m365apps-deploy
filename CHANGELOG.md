@@ -5,6 +5,49 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Exit code 17003 was described as a network problem.** The toolkit
+  logged it as "queued but could not run. Check network to Office CDN".
+  Microsoft documents it as `ERROR_ANOTHER_RUNNING_SCENARIO`: another
+  Click-to-Run operation is already running, typically a sibling Visio /
+  Project install or Office updating itself. 17000, 17001 and 17004 were
+  also mis-described, and now follow the
+  [Office CSP status codes](https://learn.microsoft.com/windows/client-management/mdm/office-csp#status-code);
+  17005, 17006, 17007 and 17100 are new. Content missing from the CDN is
+  17004.
+
+### Added
+
+- **Retry when another install holds the lock.** When setup.exe exits
+  1618 or 17003, nothing was changed, so `Invoke-ODTSetup` runs it again
+  after 60 seconds and again after 120 seconds. Each retry is a
+  severity-2 log line naming the exit code and what Click-to-Run was
+  doing at the time (`scenario=UPDATE` = Office updating itself,
+  `scenario=INSTALL` = a sibling install). A timed-out run is never
+  retried. If the third run still fails, the code goes back to Intune;
+  the generated `*-IntuneConfig.md` now lists `17003` as **Retry** so
+  Intune takes over from there. Every setup.exe call gets this,
+  including the consumer-Office removal pass and the uninstall scripts.
+- **Progress lines in every product log.** Only `Install-M365Apps.ps1`
+  passed a log callback to `Invoke-ODTSetup`, so the Visio, Project,
+  language-pack and uninstall logs had no progress lines. All nine call
+  sites now pass one, and a test keeps it that way.
+
+### Changed
+
+- **One exit-code table.** The log message, the success decision and the
+  retry decision for each code now come from a single table in
+  `ODTInvoke.psm1`. `Get-ODTExitCodeResult` gains a `Retryable` field,
+  and a test pins the log footer's copy of the short descriptions to the
+  table.
+- **`Invoke-ODTSetup` result.** `DurationSeconds` and `StartedUtc` now
+  span the whole run, retry waits included, because that is what counts
+  against ESP and Intune time limits. `AttemptCount` and `Attempts` show
+  what was retried. The sampling fields describe the final attempt.
+
 ## [1.0.10] - 2026-09-11
 
 ### Fixed

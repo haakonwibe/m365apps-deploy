@@ -340,9 +340,15 @@ __PROGRAM_ROW_UNINSTALL__
 | Device restart behaviour | Determine behaviour based on return codes |
 
 ## 3. Return codes
-Start from the Intune default list, then **add `17002` as Failed**.
-That code is how this toolkit reports "setup.exe returned 0 but the
-product is not actually installed" silent-failure detection.
+Start from the Intune default list, then **add `17003` as Retry and
+`17002` as Failed**.
+
+- `17003` means another Click-to-Run operation was running (a sibling
+  install, or Office updating itself). The script already retries it
+  twice over about three minutes; mapping it to Retry lets Intune take
+  over if the other operation runs longer than that.
+- `17002` is how this toolkit reports "setup.exe returned 0 but the
+  product is not actually installed" silent-failure detection.
 
 | Return code | Code type |
 |-------------|-----------|
@@ -351,6 +357,7 @@ product is not actually installed" silent-failure detection.
 | 3010  | Soft reboot |
 | 1641  | Hard reboot |
 | 1618  | Retry |
+| 17003 | Retry |
 | 1603  | Failed |
 | 17002 | Failed |
 

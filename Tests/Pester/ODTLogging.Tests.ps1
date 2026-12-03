@@ -160,6 +160,13 @@ Describe 'Stop-ODTLogSession Result line derives from ExitCode' {
         $content | Should -Match 'Result         : Success, reboot initiated\.'
     }
 
+    It 'writes Result: Failed (another Click-to-Run operation in progress). for exit code 17003' {
+        $logFile = 'result-exit-17003.log'
+        Stop-ODTLogSession -ScriptName 'Pester-Result' -ExitCode 17003 -LogFile $logFile -LogPath $script:TestLogRoot
+        $content = Get-Content -LiteralPath (Join-Path $script:TestLogRoot $logFile) -Raw
+        $content | Should -Match 'Result         : Failed \(another Click-to-Run operation in progress\)\.'
+    }
+
     It 'writes Result: Failed (exit code N). for unknown non-zero exit codes' {
         $logFile = 'result-exit-99999.log'
         Stop-ODTLogSession -ScriptName 'Pester-Result' -ExitCode 99999 -LogFile $logFile -LogPath $script:TestLogRoot
@@ -283,5 +290,36 @@ Describe 'ODTLogging module surface' {
         )
         $actual = @((Get-Module ODTLogging).ExportedFunctions.Keys | Sort-Object)
         $actual | Should -Be $expected
+    }
+}
+
+Describe 'Footer Result line agrees with the ODTInvoke exit-code table' {
+    # Stop-ODTLogSession keeps its own copy of the short descriptions, because
+    # Common\ modules do not import each other. This pins the copy to the
+    # canonical table so a code added there cannot read differently in the
+    # footer than in Get-ODTExitCodeResult.
+
+    BeforeAll {
+        $invokePath = Join-Path -Path (Resolve-Path -Path (Join-Path -Path $PSScriptRoot -ChildPath '..\..')) -ChildPath 'Common\ODTInvoke.psm1'
+        Import-Module $invokePath -Force
+        $script:TableCodes = @(& (Get-Module ODTInvoke) { $script:ODTExitCodes.Keys } | Sort-Object)
+    }
+
+    AfterAll {
+        Remove-Module ODTInvoke -ErrorAction SilentlyContinue
+    }
+
+    It 'covers at least the codes the toolkit is known to produce' {
+        foreach ($code in 0, 1603, 1618, 3010, 17002, 17003) { $script:TableCodes | Should -Contain $code }
+    }
+
+    It 'writes the same Result text as Get-ODTExitCodeResult for every code in the table' {
+        foreach ($code in $script:TableCodes) {
+            $logFile = "footer-sync-$code.log"
+            Stop-ODTLogSession -ScriptName 'Pester-Sync' -ExitCode $code -LogFile $logFile -LogPath $script:TestLogRoot
+            $content  = Get-Content -LiteralPath (Join-Path $script:TestLogRoot $logFile) -Raw
+            $expected = (Get-ODTExitCodeResult -ExitCode $code).Description
+            $content | Should -Match ('Result         : {0}' -f [regex]::Escape($expected)) -Because "exit code $code"
+        }
     }
 }

@@ -107,6 +107,15 @@ Start-ODTLogSession -ScriptName $ScriptName -ScriptVersion $ScriptVersion -Param
 # further into the script).
 Write-ODTLog -Message ("Invocation context: PSScriptRoot='{0}' PSCommandPath='{1}' Resolved SetupExePath='{2}'" -f $PSScriptRoot, $PSCommandPath, $SetupExePath) -Component $ScriptName -LogFile $LogFile -LogPath $LogPath
 
+# setup.exe progress lines and retry notices arrive through this callback.
+# Authored here, not inside ODTInvoke: a scriptblock runs in the session state
+# it was defined in, so this one can see Write-ODTLog while the module stays
+# free of any dependency on ODTLogging.
+$progressCallback = {
+    param($line, $severity)
+    Write-ODTLog -Message $line -Severity $severity -Component $ScriptName -LogFile $LogFile -LogPath $LogPath
+}
+
 $exit    = 0
 $summary = 'Language pack install succeeded.'
 
@@ -188,7 +197,8 @@ try {
 
     Write-ODTLog -Message ("Installing language pack: '{0}'." -f $LanguageID) -Component $ScriptName -LogFile $LogFile -LogPath $LogPath
     Write-ODTLog -Message 'Starting setup.exe /configure.' -Component $ScriptName -LogFile $LogFile -LogPath $LogPath
-    $result = Invoke-ODTSetup -SetupExePath $setupPath -ConfigurationPath $renderedPath
+    $result = Invoke-ODTSetup -SetupExePath $setupPath -ConfigurationPath $renderedPath `
+                              -ProgressCallback $progressCallback
 
     $severity = if ($result.Success) { 1 } else { 3 }
     Write-ODTLog -Message ("setup.exe exit: {0} ({1}s). {2}" -f $result.ExitCode, $result.DurationSeconds, $result.Message) -Severity $severity -Component $ScriptName -LogFile $LogFile -LogPath $LogPath

@@ -63,8 +63,9 @@ assembling and reconciling several for every new tenant.
   footer, severity 1/2/3, PID, user context, and source-line trace.
 - 🔁 **Rotation** at 10 MB; old log becomes `.log.old`.
 - ✅ **Pre-flight checks** — elevation, pending reboot, disk space.
-  Concurrency is delegated to ODT's own mutex (exit 1618 is surfaced
-  accurately via `Get-ODTExitCodeResult`).
+  Concurrency is delegated to ODT's own mutex; when another install
+  holds it (exit 1618 or 17003) the script waits and retries twice
+  before handing the code back to Intune.
 - 🔍 **Authoritative detection** — no DisplayName scans; reads the
   Click-to-Run `Configuration` hive directly.
 - 🧪 **Catches ODT silent failures** — post-install registry verification

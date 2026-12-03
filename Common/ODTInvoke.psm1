@@ -26,10 +26,13 @@
         Resolve-ODTConfigurationPath   - local file / URL / default fallback
         Resolve-ODTSetupPath           - bundled / evergreen download
         Invoke-ODTSetup                - run setup.exe, sample progress while
-                                         it runs, and interpret the exit code
+                                         it runs, interpret the exit code, and
+                                         retry when another install held the
+                                         lock
         Get-ODTC2RPhaseTimeline        - C2R's own download/apply timings
         Get-ODTExitCodeMessage         - translate numeric exit codes to text
-        Get-ODTExitCodeResult          - structured Success/Failed classification
+        Get-ODTExitCodeResult          - structured Success/Failed/Retryable
+                                         classification
 
     Invoke-ODTSetup samples the machine while setup.exe runs and hands each
     sample to an optional -ProgressCallback scriptblock. That indirection is
@@ -53,18 +56,66 @@ $script:ODTEvergreenUrl = 'https://officecdn.microsoft.com/pr/wsus/setup.exe'
 # reporting it as the active task hides everything that matters.
 $script:ODTStructuralTasks = @('SCENARIO', 'BRANCH', 'GROUP', 'PROMPTUSER')
 
-$script:KnownExitCodes = @{
-    0     = 'Success.'
-    1602  = 'User cancelled the install.'
-    1603  = 'Fatal install failure (generic). Inspect ODT logs for root cause.'
-    1618  = 'Another installation is already in progress. Wait and retry.'
-    1641  = 'Install succeeded and a reboot was initiated.'
-    3010  = 'Install succeeded; a reboot is required to complete.'
-    17000 = 'Office Deployment Tool failed to start.'
-    17001 = 'ODT failed to parse configuration.xml.'
-    17002 = 'ODT reported a failure during install/uninstall. Inspect the ODT log for details.'
-    17003 = 'ODT installation queued but could not run. Check network to Office CDN.'
-    17004 = 'Unknown ODT exit state.'
+# Every exit code the toolkit interprets, in one table, so the log message, the
+# success decision and the retry decision cannot drift apart.
+#
+#   Message   - long form, written to the log after setup.exe exits.
+#   Summary   - short form for log footers and Get-ODTExitCodeResult. $null
+#               means the generic "Failed (exit code N).". The footer switch in
+#               ODTLogging.psm1 keeps its own copy, because Common\ modules do
+#               not depend on each other; ODTLogging.Tests.ps1 keeps the two in
+#               step.
+#   Succeeded - counts as a successful install.
+#   Retryable - another operation held the install lock, so nothing was changed
+#               and running setup.exe again shortly can succeed.
+#
+# 16xx and 3010 are Windows Installer codes. The 17xxx codes are Click-to-Run's
+# own, worded after Microsoft's Office CSP status-code table:
+# https://learn.microsoft.com/windows/client-management/mdm/office-csp#status-code
+$script:ODTExitCodes = @{
+    0     = @{ Succeeded = $true;  Retryable = $false; Summary = 'Success.'
+               Message   = 'Success.' }
+    1602  = @{ Succeeded = $false; Retryable = $false; Summary = $null
+               Message   = 'User cancelled the install.' }
+    1603  = @{ Succeeded = $false; Retryable = $false; Summary = 'Failed (generic install failure).'
+               Message   = 'Fatal install failure (generic). Inspect ODT logs for root cause.' }
+    1618  = @{ Succeeded = $false; Retryable = $true;  Summary = 'Failed (another install in progress).'
+               Message   = 'Another installation is already in progress. Wait and retry.' }
+    1641  = @{ Succeeded = $true;  Retryable = $false; Summary = 'Success, reboot initiated.'
+               Message   = 'Install succeeded and a reboot was initiated.' }
+    3010  = @{ Succeeded = $true;  Retryable = $false; Summary = 'Success, reboot required.'
+               Message   = 'Install succeeded; a reboot is required to complete.' }
+    17000 = @{ Succeeded = $false; Retryable = $false; Summary = $null
+               Message   = 'The Click-to-Run client failed to start (ERROR_PROCESSPOOL_INITIALIZATION).' }
+    17001 = @{ Succeeded = $false; Retryable = $false; Summary = $null
+               Message   = 'Click-to-Run could not queue the install scenario (ERROR_QUEUE_SCENARIO).' }
+    17002 = @{ Succeeded = $false; Retryable = $false; Summary = 'Failed (ODT reported failure).'
+               Message   = 'ODT reported a failure during install/uninstall: cancelled, cancelled by another installation, out of disk space, or an unknown language ID (ERROR_COMPLETING_SCENARIO). Inspect the ODT log for details.' }
+    17003 = @{ Succeeded = $false; Retryable = $true;  Summary = 'Failed (another Click-to-Run operation in progress).'
+               Message   = 'Another Click-to-Run operation is already running, typically a sibling install or Office updating itself (ERROR_ANOTHER_RUNNING_SCENARIO).' }
+    17004 = @{ Succeeded = $false; Retryable = $false; Summary = $null
+               Message   = 'Click-to-Run could not complete and needs clean-up: unknown product or language, content not available on the Office CDN, or a failed signature check (ERROR_COMPLETING_SCENARIO_NEED_CLEAN_UP).' }
+    17005 = @{ Succeeded = $false; Retryable = $false; Summary = $null
+               Message   = 'Click-to-Run cancelled the scenario as planned (ERROR_SCENARIO_CANCELLED_AS_PLANNED).' }
+    17006 = @{ Succeeded = $false; Retryable = $false; Summary = $null
+               Message   = 'Click-to-Run cancelled the scenario because Office apps were running (ERROR_SCENARIO_CANCELLED).' }
+    17007 = @{ Succeeded = $false; Retryable = $false; Summary = $null
+               Message   = 'Click-to-Run requires a Remove Installation clean-up first (ERROR_REMOVE_INSTALLATION_NEEDED).' }
+    17100 = @{ Succeeded = $false; Retryable = $false; Summary = $null
+               Message   = 'The Click-to-Run client rejected its command line (ERROR_HANDLING_COMMAND_LINE).' }
+}
+
+# Private: the table row for a code, or $null when the code is not in it.
+function Get-ODTExitCodeInfo {
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [Parameter(Mandatory)]
+        [int] $ExitCode
+    )
+
+    if ($script:ODTExitCodes.ContainsKey($ExitCode)) { return $script:ODTExitCodes[$ExitCode] }
+    return $null
 }
 
 function Get-ODTExitCodeMessage {
@@ -90,9 +141,8 @@ function Get-ODTExitCodeMessage {
         [int] $ExitCode
     )
 
-    if ($script:KnownExitCodes.ContainsKey($ExitCode)) {
-        return $script:KnownExitCodes[$ExitCode]
-    }
+    $info = Get-ODTExitCodeInfo -ExitCode $ExitCode
+    if ($null -ne $info) { return $info.Message }
     return ("Exit code {0}: no known description. Inspect ODT logs in C:\ProgramData\M365AppsDeploy\Logs\ODT\." -f $ExitCode)
 }
 
@@ -104,10 +154,12 @@ function Get-ODTExitCodeResult {
 
 .DESCRIPTION
     Complements Get-ODTExitCodeMessage (long-form diagnostics). This
-    function returns a structured result with three fields:
+    function returns a structured result with four fields:
 
         ExitCode    [int]
         Succeeded   [bool]   - $true for 0, 3010, 1641; $false otherwise
+        Retryable   [bool]   - $true when another install held the lock
+                               (1618, 17003), so a later run can succeed
         Description [string] - concise Success/Failed phrase
 
     Callers that need the legacy long-form text should keep using
@@ -117,7 +169,7 @@ function Get-ODTExitCodeResult {
     Numeric exit code.
 
 .OUTPUTS
-    [pscustomobject] with ExitCode, Succeeded, Description.
+    [pscustomobject] with ExitCode, Succeeded, Retryable, Description.
 
 .EXAMPLE
     Get-ODTExitCodeResult -ExitCode 0
@@ -138,22 +190,17 @@ function Get-ODTExitCodeResult {
         [int] $ExitCode
     )
 
-    switch ($ExitCode) {
-        0     { $succeeded = $true;  $description = 'Success.' ; break }
-        3010  { $succeeded = $true;  $description = 'Success, reboot required.' ; break }
-        1641  { $succeeded = $true;  $description = 'Success, reboot initiated.' ; break }
-        1603  { $succeeded = $false; $description = 'Failed (generic install failure).' ; break }
-        1618  { $succeeded = $false; $description = 'Failed (another install in progress).' ; break }
-        17002 { $succeeded = $false; $description = 'Failed (ODT reported failure).' ; break }
-        default {
-            $succeeded   = $false
-            $description = "Failed (exit code $ExitCode)."
-        }
-    }
+    $info = Get-ODTExitCodeInfo -ExitCode $ExitCode
+
+    $succeeded   = ($null -ne $info) -and [bool]$info.Succeeded
+    $retryable   = ($null -ne $info) -and [bool]$info.Retryable
+    $description = if ($null -ne $info -and $null -ne $info.Summary) { [string]$info.Summary }
+                   else { "Failed (exit code $ExitCode)." }
 
     [pscustomobject]@{
         ExitCode    = $ExitCode
-        Succeeded   = $succeeded
+        Succeeded   = [bool]$succeeded
+        Retryable   = [bool]$retryable
         Description = $description
     }
 }
@@ -1041,74 +1088,10 @@ function ConvertFrom-ODTC2RFileTime {
     catch { return $null }
 }
 
-function Invoke-ODTSetup {
-<#
-.SYNOPSIS
-    Run setup.exe /configure against a prepared configuration XML and return
-    a structured result, sampling progress while it runs.
-
-.DESCRIPTION
-    Launches setup.exe hidden and waits for it, but instead of one blocking
-    wait it waits in -ProgressIntervalSeconds slices and takes a sample of the
-    machine between slices. Each sample is rendered as a single line and handed
-    to -ProgressCallback, so an install that used to be a 15-minute silence in
-    the log becomes a readable timeline of Click-to-Run phases, download
-    throughput and disk growth.
-
-    Sampling adds no time to the install: the interval wait *is* the wait on
-    setup.exe, and it returns the instant the process exits.
-
-    The sample schedule is absolute rather than "sleep N", because the process
-    snapshot costs about a second and a relative sleep would accumulate that
-    drift across a long run.
-
-.PARAMETER SetupExePath
-    Absolute path to setup.exe.
-
-.PARAMETER ConfigurationPath
-    Absolute path to a configuration.xml.
-
-.PARAMETER TimeoutMinutes
-    How long to wait for the process to exit before killing it. Defaults to
-    60 minutes, which covers realistic install + download times. The lower
-    bound is 1 minute so the timeout path can be exercised in a lab without a
-    five-minute wait.
-
-.PARAMETER ProgressIntervalSeconds
-    Seconds between samples. 0 disables sampling entirely and restores the
-    single-blocking-wait behaviour exactly. Use 15 when actively diagnosing a
-    slow install - phase resolution is one interval.
-
-.PARAMETER ProgressCallback
-    Scriptblock invoked as & $ProgressCallback $line $severity for each sample.
-
-    Author it in the calling script, not here: a scriptblock runs in the
-    session state it was defined in, which is how the callback can reach
-    Write-ODTLog and the caller's $LogFile / $LogPath without this module
-    taking a dependency on ODTLogging. A scriptblock created inside this
-    module would run in module scope, where those are invisible.
-
-    A callback that throws is caught and ignored - logging must never break
-    the install.
-
-.PARAMETER SamplerBudgetMilliseconds
-    Wall-clock budget per individual sampler. A sampler that exceeds it is
-    disabled for the rest of the run.
-
-.PARAMETER MaxRetainedSamples
-    Cap on samples kept in the returned object. Past the cap the callback
-    still fires (so the log stays complete) but nothing more is retained in
-    memory - relevant only for pathological interval/timeout combinations.
-
-.OUTPUTS
-    PSCustomObject. ExitCode, DurationSeconds, Success and Message keep their
-    original names, types and meanings; TimedOut, StartedUtc, EndedUtc,
-    SampleCount, Samples, PhaseSummary and DisabledSamplers are additions.
-
-.EXAMPLE
-    $cb = { param($line, $severity) Write-ODTLog -Message $line -Severity $severity -Component 'Install-M365Apps' -LogFile 'M365Apps-Install.log' }
-    Invoke-ODTSetup -SetupExePath $setup -ConfigurationPath $xml -ProgressCallback $cb
-#>
+# Private: one run of setup.exe, sampled while it runs. Invoke-ODTSetup wraps
+# it with the retry policy; the parameters are documented there and arrive
+# already validated.
+function Invoke-ODTSetupAttempt {
     [CmdletBinding()]
     [OutputType([pscustomobject])]
     param(
@@ -1118,19 +1101,15 @@ function Invoke-ODTSetup {
         [Parameter(Mandatory)]
         [string] $ConfigurationPath,
 
-        [ValidateRange(1, 240)]
-        [int] $TimeoutMinutes = 60,
+        [int] $TimeoutMinutes,
 
-        [ValidateRange(0, 600)]
-        [int] $ProgressIntervalSeconds = 30,
+        [int] $ProgressIntervalSeconds,
 
         [scriptblock] $ProgressCallback,
 
-        [ValidateRange(250, 30000)]
-        [int] $SamplerBudgetMilliseconds = 3000,
+        [int] $SamplerBudgetMilliseconds,
 
-        [ValidateRange(10, 20000)]
-        [int] $MaxRetainedSamples = 2000
+        [int] $MaxRetainedSamples
     )
 
     $argumentList = @('/configure', ('"{0}"' -f $ConfigurationPath))
@@ -1170,9 +1149,7 @@ function Invoke-ODTSetup {
                 if ($null -ne $sample) {
                     if ($samples.Count -lt $MaxRetainedSamples) { $samples.Add($sample) }
                     $previous = $sample
-                    if ($null -ne $ProgressCallback) {
-                        try { & $ProgressCallback $sample.Line 1 } catch { }
-                    }
+                    Invoke-ODTProgressCallback -Callback $ProgressCallback -Line $sample.Line -Severity 1
                 }
             }
             catch { }
@@ -1211,12 +1188,12 @@ function Invoke-ODTSetup {
     $stopwatch.Stop()
 
     $exit = $process.ExitCode
-    $success = ($exit -eq 0 -or $exit -eq 3010 -or $exit -eq 1641)
+    $classified = Get-ODTExitCodeResult -ExitCode $exit
 
     [pscustomobject]@{
         ExitCode         = $exit
         DurationSeconds  = [int]$stopwatch.Elapsed.TotalSeconds
-        Success          = [bool]$success
+        Success          = [bool]$classified.Succeeded
         Message          = Get-ODTExitCodeMessage -ExitCode $exit
         TimedOut         = $false
         StartedUtc       = $startUtc
@@ -1225,6 +1202,249 @@ function Invoke-ODTSetup {
         Samples          = @($samples)
         PhaseSummary     = @(Get-ODTPhaseSummary -Samples @($samples))
         DisabledSamplers = @(Get-ODTDisabledSamplerReport -Disabled $disabled)
+    }
+}
+
+# Private. A callback that throws is swallowed: logging must never break the
+# install.
+function Invoke-ODTProgressCallback {
+    [CmdletBinding()]
+    param(
+        [AllowNull()]
+        [scriptblock] $Callback,
+
+        [Parameter(Mandatory)]
+        [string] $Line,
+
+        [ValidateSet(1, 2, 3)]
+        [int] $Severity = 1
+    )
+
+    if ($null -eq $Callback) { return }
+    try { & $Callback $Line $Severity } catch { }
+}
+
+# Private. The only sleep on the retry path, kept in its own function so tests
+# can mock it instead of waiting.
+function Wait-ODTRetryDelay {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [int] $Seconds
+    )
+
+    if ($Seconds -gt 0) { Start-Sleep -Seconds $Seconds }
+}
+
+# Private. What Click-to-Run is doing right now, for the retry log line, so an
+# admin can see what held the lock: a sibling install, or Office updating
+# itself. Diagnostic only - the retry decision never depends on it.
+function Get-ODTBusyDescription {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    try {
+        $snapshot = Get-ODTC2RScenarioSnapshot
+        if ($null -eq $snapshot.Active) {
+            return ('no Click-to-Run task outstanding (scenario={0})' -f $snapshot.Scenario)
+        }
+        return ('scenario={0} active={1} done={2}/{3}' -f $snapshot.Scenario, $snapshot.Active, $snapshot.Completed, $snapshot.Total)
+    }
+    catch {
+        return ('unavailable ({0})' -f $_.Exception.Message)
+    }
+}
+
+function Invoke-ODTSetup {
+<#
+.SYNOPSIS
+    Run setup.exe /configure against a prepared configuration XML and return
+    a structured result, sampling progress while it runs and retrying when
+    another install held the lock.
+
+.DESCRIPTION
+    Launches setup.exe hidden and waits for it, but instead of one blocking
+    wait it waits in -ProgressIntervalSeconds slices and takes a sample of the
+    machine between slices. Each sample is rendered as a single line and handed
+    to -ProgressCallback, so an install that used to be a 15-minute silence in
+    the log becomes a readable timeline of Click-to-Run phases, download
+    throughput and disk growth.
+
+    Sampling adds no time to the install: the interval wait *is* the wait on
+    setup.exe, and it returns the instant the process exits.
+
+    The sample schedule is absolute rather than "sleep N", because the process
+    snapshot costs about a second and a relative sleep would accumulate that
+    drift across a long run.
+
+    Retry. When setup.exe exits with a code the exit-code table marks
+    Retryable - 1618 (Windows Installer busy) or 17003 (another Click-to-Run
+    operation running) - nothing was changed, and the competing operation is
+    usually a sibling Visio / Project install or Office updating itself during
+    ESP. Running again shortly then succeeds, inside the same Intune attempt
+    instead of after Intune's own retry interval. The wait doubles each time:
+    with the defaults, 60s then 120s, three attempts and at most three minutes
+    of waiting. Each retry is reported through -ProgressCallback at severity 2,
+    naming what Click-to-Run was doing at the time.
+
+    Nothing else is retried. A timed-out attempt never is, so a run cannot
+    outgrow Intune's install time limit by retrying a long failure.
+
+.PARAMETER SetupExePath
+    Absolute path to setup.exe.
+
+.PARAMETER ConfigurationPath
+    Absolute path to a configuration.xml.
+
+.PARAMETER TimeoutMinutes
+    How long to wait for one attempt to exit before killing it. Defaults to
+    60 minutes, which covers realistic install + download times. The lower
+    bound is 1 minute so the timeout path can be exercised in a lab without a
+    five-minute wait.
+
+.PARAMETER ProgressIntervalSeconds
+    Seconds between samples. 0 disables sampling entirely and restores the
+    single-blocking-wait behaviour exactly. Use 15 when actively diagnosing a
+    slow install - phase resolution is one interval.
+
+.PARAMETER ProgressCallback
+    Scriptblock invoked as & $ProgressCallback $line $severity for each sample
+    and for each retry notice.
+
+    Author it in the calling script, not here: a scriptblock runs in the
+    session state it was defined in, which is how the callback can reach
+    Write-ODTLog and the caller's $LogFile / $LogPath without this module
+    taking a dependency on ODTLogging. A scriptblock created inside this
+    module would run in module scope, where those are invisible.
+
+    A callback that throws is caught and ignored - logging must never break
+    the install.
+
+.PARAMETER SamplerBudgetMilliseconds
+    Wall-clock budget per individual sampler. A sampler that exceeds it is
+    disabled for the rest of the run.
+
+.PARAMETER MaxRetainedSamples
+    Cap on samples kept in the returned object. Past the cap the callback
+    still fires (so the log stays complete) but nothing more is retained in
+    memory - relevant only for pathological interval/timeout combinations.
+
+.PARAMETER MaxAttempts
+    Total setup.exe runs allowed when the exit code is Retryable. 1 disables
+    retrying.
+
+.PARAMETER RetryDelaySeconds
+    Wait before the first retry; each later wait doubles it. The ranges of
+    this and -MaxAttempts cap the total wait at 14 minutes.
+
+.OUTPUTS
+    PSCustomObject. ExitCode, Success, Message, TimedOut and the sampling
+    fields (SampleCount, Samples, PhaseSummary, DisabledSamplers) describe the
+    final attempt. DurationSeconds and StartedUtc / EndedUtc span the whole
+    run, retry waits included, because that is what counts against the ESP and
+    Intune time limits. AttemptCount and Attempts (one record per run, with
+    Attempt, ExitCode, DurationSeconds and StartedUtc) show what was retried.
+
+.EXAMPLE
+    $cb = { param($line, $severity) Write-ODTLog -Message $line -Severity $severity -Component 'Install-M365Apps' -LogFile 'M365Apps-Install.log' }
+    Invoke-ODTSetup -SetupExePath $setup -ConfigurationPath $xml -ProgressCallback $cb
+#>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [Parameter(Mandatory)]
+        [string] $SetupExePath,
+
+        [Parameter(Mandatory)]
+        [string] $ConfigurationPath,
+
+        [ValidateRange(1, 240)]
+        [int] $TimeoutMinutes = 60,
+
+        [ValidateRange(0, 600)]
+        [int] $ProgressIntervalSeconds = 30,
+
+        [scriptblock] $ProgressCallback,
+
+        [ValidateRange(250, 30000)]
+        [int] $SamplerBudgetMilliseconds = 3000,
+
+        [ValidateRange(10, 20000)]
+        [int] $MaxRetainedSamples = 2000,
+
+        [ValidateRange(1, 4)]
+        [int] $MaxAttempts = 3,
+
+        [ValidateRange(0, 120)]
+        [int] $RetryDelaySeconds = 60
+    )
+
+    $attemptParams = @{
+        SetupExePath              = $SetupExePath
+        ConfigurationPath         = $ConfigurationPath
+        TimeoutMinutes            = $TimeoutMinutes
+        ProgressIntervalSeconds   = $ProgressIntervalSeconds
+        ProgressCallback          = $ProgressCallback
+        SamplerBudgetMilliseconds = $SamplerBudgetMilliseconds
+        MaxRetainedSamples        = $MaxRetainedSamples
+    }
+
+    $runClock = [System.Diagnostics.Stopwatch]::StartNew()
+    $attempts = @()
+    $result   = $null
+
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        $result = Invoke-ODTSetupAttempt @attemptParams
+        $attempts += [pscustomobject]@{
+            Attempt         = $attempt
+            ExitCode        = $result.ExitCode
+            DurationSeconds = $result.DurationSeconds
+            StartedUtc      = $result.StartedUtc
+        }
+
+        $retryable = (-not $result.Success) -and (-not $result.TimedOut) -and
+                     (Get-ODTExitCodeResult -ExitCode $result.ExitCode).Retryable
+        if (-not $retryable) { break }
+
+        if ($attempt -ge $MaxAttempts) {
+            if ($MaxAttempts -gt 1) {
+                Invoke-ODTProgressCallback -Callback $ProgressCallback -Severity 2 -Line (
+                    'setup.exe exited {0} on all {1} attempts; giving up. Click-to-Run now: {2}.' -f
+                    $result.ExitCode, $MaxAttempts, (Get-ODTBusyDescription))
+            }
+            break
+        }
+
+        $delay = [int]($RetryDelaySeconds * [math]::Pow(2, $attempt - 1))
+        Invoke-ODTProgressCallback -Callback $ProgressCallback -Severity 2 -Line (
+            'setup.exe attempt {0}/{1} exited {2} after {3}s: {4} Click-to-Run now: {5}. Retrying in {6}s.' -f
+            $attempt, $MaxAttempts, $result.ExitCode, $result.DurationSeconds, $result.Message,
+            (Get-ODTBusyDescription), $delay)
+        Wait-ODTRetryDelay -Seconds $delay
+    }
+
+    $runClock.Stop()
+
+    if ($attempts.Count -gt 1 -and $result.Success) {
+        Invoke-ODTProgressCallback -Callback $ProgressCallback -Severity 1 -Line (
+            'setup.exe succeeded on attempt {0}/{1}.' -f $attempts.Count, $MaxAttempts)
+    }
+
+    [pscustomobject]@{
+        ExitCode         = $result.ExitCode
+        DurationSeconds  = [int]$runClock.Elapsed.TotalSeconds
+        Success          = [bool]$result.Success
+        Message          = $result.Message
+        TimedOut         = [bool]$result.TimedOut
+        StartedUtc       = $attempts[0].StartedUtc
+        EndedUtc         = $result.EndedUtc
+        AttemptCount     = $attempts.Count
+        Attempts         = $attempts
+        SampleCount      = $result.SampleCount
+        Samples          = $result.Samples
+        PhaseSummary     = $result.PhaseSummary
+        DisabledSamplers = $result.DisabledSamplers
     }
 }
 

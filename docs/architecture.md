@@ -243,7 +243,9 @@ The same invariant is why `Invoke-ODTSetup` takes a `-ProgressCallback`
 scriptblock instead of importing `ODTLogging` and writing lines itself: a
 scriptblock executes in the session state it was *defined* in, so a callback
 authored in `Install-M365Apps.ps1` resolves `Write-ODTLog` and the caller's
-log target with no coupling at all. Corollary: the callback must be authored
+log target with no coupling at all. Every install and uninstall script
+passes one, because progress lines and retry notices both arrive through it;
+a call without it would retry silently. Corollary: the callback must be authored
 in the caller. One built with `[scriptblock]::Create()` inside the module
 would run in module scope, where `Write-ODTLog` is invisible.
 
@@ -370,9 +372,11 @@ consistent because both use the `Registry64` view.
 
 IME captures the install command's exit code and matches it against
 the Win32 app's "Return codes" table. The toolkit uses ODT-standard
-codes — `0`, `3010`, `1641` = success; `1618` = retry; `1603` = failed;
-`17002` = ODT-reported failure (including the silent-failure
-post-check). Mapping `17002` to **Failed** in the Win32 app config
+codes — `0`, `3010`, `1641` = success; `1618` and `17003` = retry;
+`1603` = failed; `17002` = ODT-reported failure (including the
+silent-failure post-check). Mapping `17003` to **Retry** hands a
+still-busy install lock back to Intune once the script's own retries
+are spent. Mapping `17002` to **Failed** in the Win32 app config
 is required: without it, IME treats a toolkit silent-failure exit as
 success, the failing detection verdict surfaces alone, and the
 install-side error stays hidden from operator reports.
@@ -669,7 +673,9 @@ For every `Install-*.ps1`:
 6.  Resolve-ODTConfigurationPath  (local | URL | bundled default)
 7.  Invoke-ODTSetup               (setup.exe /configure, sampling progress
                                    every -ProgressIntervalSeconds, capture
-                                   exit code)
+                                   exit code; rerun after 60s / 120s on
+                                   1618 or 17003 - see "Concurrency is
+                                   delegated to ODT" below)
 7b. Log C2R phase summary         (derived from the samples just taken)
 8.  Post-install verification     (Test-ProductInstalled — registry check
                                    via Registry64 helpers, catches silent
@@ -701,10 +707,22 @@ setup.exe / Click-to-Run processes before launching the install. ODT
 and the underlying Windows Installer already use a global mutex to
 serialise concurrent operations — if another install is truly in
 flight, setup.exe returns `1618` ("Another installation is already in
-progress") or a related code (0-1018, 17003-2031, 2035-0, etc.), and
-the wrapper's `Get-ODTExitCodeResult` translates that directly into a
-`Failed (another install in progress)` result line. Intune sees the
-non-zero exit and retries on its own schedule.
+progress") or `17003` ("another Click-to-Run scenario is running"; the
+UI shows related codes such as 0-1018, 17003-2031, 2035-0).
+
+Both codes mean nothing was changed, so `Invoke-ODTSetup` acts on them
+*after the fact*: it reruns setup.exe after 60 seconds and again after
+120 seconds, logging what Click-to-Run was doing each time. That keeps
+a sibling Visio / Project install, or Office updating itself during
+ESP, inside one Intune attempt instead of costing Intune's own retry
+interval. If the third run still hits the lock, the exit code goes back
+to Intune, which retries on its own schedule when the code is mapped to
+**Retry**. Which codes are retried is one column of the exit-code table
+in `ODTInvoke.psm1`, so the decision cannot drift from the messages.
+
+A timed-out run is never retried, so the retries cannot push a run past
+Intune's install time limit; the parameter ranges cap the total wait at
+14 minutes.
 
 The toolkit deliberately does **not** include a `Test-NoRunningSetup`
 check that scans for `setup.exe` / `OfficeClickToRun.exe` in the
@@ -720,7 +738,8 @@ process list. Reasons:
   handling concurrency: [Microsoft 365 Apps deployment exit codes](https://learn.microsoft.com/microsoft-365-apps/deploy/overview-deploying-languages-microsoft-365-apps).
 
 Principle: don't replicate checks that the underlying tool already
-does better. Trust ODT's concurrency handling.
+does better. Trust ODT's concurrency handling, and react to the exit
+code it returns.
 
 ## Uninstall-flow sequence
 
@@ -820,7 +839,8 @@ Office.
 | 0      | Success                                                          | Mark as installed           |
 | 3010   | Success; reboot required                                         | Mark as installed + reboot  |
 | 1641   | Success; reboot initiated                                        | Mark as installed           |
-| 1618   | Another install in progress — retryable                          | Retry                       |
+| 1618   | Another install in progress — retried twice in-script first      | Retry                       |
+| 17003  | Another Click-to-Run operation running — retried twice in-script | Retry                       |
 | 1603   | Fatal install failure (generic) — we map unexpected errors here  | Mark as failed              |
 | 17002  | ODT reported a failure, including silent-failure post-checks     | Mark as failed              |
 | others | Forwarded from ODT as-is                                         | Interpreted by Intune       |
