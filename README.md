@@ -6,7 +6,7 @@
 ![PowerShell 5.1+](https://img.shields.io/badge/PowerShell-5.1%2B-5391FE?logo=powershell&logoColor=white)
 ![Intune Win32](https://img.shields.io/badge/Intune-Win32-0078D4?logo=microsoft&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
-![Version](https://img.shields.io/badge/version-1.0.10-blue.svg)
+![Version](https://img.shields.io/badge/version-1.0.11-blue.svg)
 
 [![m365apps-deploy poster](site/poster.png)](https://haakonwibe.github.io/m365apps-deploy/)
 
@@ -62,14 +62,18 @@ assembling and reconciling several for every new tenant.
 - 🪵 **CMTrace-compatible logs** — every script, session-header to
   footer, severity 1/2/3, PID, user context, and source-line trace.
 - 🔁 **Rotation** at 10 MB; old log becomes `.log.old`.
-- ✅ **Pre-flight checks** — elevation, pending reboot, disk space.
-  Concurrency is delegated to ODT's own mutex (exit 1618 is surfaced
-  accurately via `Get-ODTExitCodeResult`).
+- ✅ **Pre-flight checks** — elevation and disk space block the run; a
+  pending reboot is logged as a warning. Concurrency is delegated to ODT's own mutex; when another install
+  holds it (exit 1618 or 17003) the script waits and retries twice
+  before handing the code back to Intune.
 - 🔍 **Authoritative detection** — no DisplayName scans; reads the
   Click-to-Run `Configuration` hive directly.
 - 🧪 **Catches ODT silent failures** — post-install registry verification
   turns "`setup.exe` returned 0 but nothing installed" into a loud
   `17002` exit.
+- 🛟 **A log line even when the toolkit cannot load** — a missing or
+  damaged `Common\` module produces one CMTrace line saying why and exit
+  `60008`, instead of a bare exit 1 with no log.
 - 🌍 **Language matrix validation** — rejects unsupported
   `(LanguageID, TargetProduct)` combos before ODT sees them.
 - 🎁 **Add-on friendly** — Visio and Project install only on top of an
@@ -540,7 +544,7 @@ cleanly from install mechanics.
 - 📄 **License**: [MIT](LICENSE)
 - 🔖 **Versioning**: [Semantic Versioning](https://semver.org/) — see
   [`CHANGELOG.md`](CHANGELOG.md).
-- 🧷 **Current version**: `1.0.10`
+- 🧷 **Current version**: `1.0.11`
 
 ---
 

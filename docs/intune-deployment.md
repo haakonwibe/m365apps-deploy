@@ -104,8 +104,12 @@ In the Microsoft Intune admin center
 7. **Install behaviour**: **System**
 8. **Device restart behaviour**: **Determine behaviour based on return codes**
 9. **Return codes**: leave the defaults (0, 1707 success; 3010 soft reboot;
-   1641 hard reboot; 1618 retry). Add `17002` as a **failed** code so
-   silent-failure detection in our scripts propagates correctly.
+   1641 hard reboot; 1618 retry). Add `17003` as **Retry** (another
+   Click-to-Run operation was still running after the script's own two
+   retries), `17002` as a **failed** code so silent-failure detection
+   in our scripts propagates correctly, and `60008` as **failed** (the
+   script could not load its `Common\` modules; see
+   [troubleshooting](troubleshooting.md#no-log-at-all-or-exit-60008-toolkit-failed-to-load)).
 10. **Requirement rules**:
     - Operating system architecture: **64-bit**
     - Minimum OS: **Windows 10 21H2** (or your org's baseline)
@@ -233,15 +237,18 @@ Once M365 Apps detection passes, IME may attempt to install them
 **in parallel**. Click-to-Run uses a global mutex for concurrent
 operations:
 
-- The losing install hits exit code **1618** ("Another install in
-  progress").
-- The Win32 app's "Return codes" table (cheat-sheet step 9) maps
-  `1618` to **Retry**.
-- IME retries on its own schedule (typically a few minutes later).
+- The losing install's setup.exe exits **17003** ("another Click-to-Run
+  operation is running") or **1618** ("another install in progress").
+- The script reruns it after 60 seconds and again after 120 seconds,
+  logging what Click-to-Run was doing each time. A sibling install that
+  finishes within those three minutes costs only the wait.
+- If the lock is still held after the third run, the script exits with
+  the code. The Win32 app's "Return codes" table (cheat-sheet step 9)
+  maps both to **Retry**, and IME retries on its own schedule, which
+  adds 5–10 minutes.
 - Eventually both succeed.
 
-This works but adds 5–10 minutes to total ESP install time. If your
-ESP window is tight, chain the sibling dependencies — e.g. make Visio
+If your ESP window is tight, chain the sibling dependencies — e.g. make Visio
 depend on **Project** in addition to M365 Apps, so Visio waits until
 Project is detected. The toolkit's add-on installs are functionally
 independent of each other, so chaining is purely a deployment-timing

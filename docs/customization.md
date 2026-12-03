@@ -152,7 +152,7 @@ even on a freshly forked toolkit you build with no flags.
 
 | Token          | Mode              | XML element controlled                                                                                                                                         | Effect when unset / null                                                                                                                            |
 |----------------|-------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `CompanyName`  | `BuildTime` (scalar)        | `<Setup Name="Company" Value="..."/>` in M365 Apps / Visio / Project base XMLs. Controls the "registered to" string in Office's Account pane.                 | The `<Setup>` line is dropped during staging; if the surrounding `<AppSettings>` block becomes empty, it is stripped too.                          |
+| `CompanyName`  | `BuildTime` (scalar)        | `<Setup Name="Company" Value="..."/>` in M365 Apps / Visio / Project base XMLs. The setting behind the Office Customization Tool's *Organization name* field. It becomes the *Company* property of new documents; see the note below. | The `<Setup>` line is dropped during staging; if the surrounding `<AppSettings>` block becomes empty, it is stripped too.                          |
 | `Language`     | `BuildTime` (scalar)        | `<Language ID="..."/>` inside the `<Product>` block of `M365Apps/Configurations/m365apps-base.xml`. Single tag (one base UI language, by design). Validated against the Microsoft 365 Apps language matrix at build time; typo'd codes fail the build. | Falls back to the registered default `en-us` (substituted into the staged XML). *The "line stripped" semantic does NOT apply* — `<Product>` requires a `<Language>` child. |
 | `ExcludedApps` | `ArrayExpansion`  | The default `<ExcludeApp>` set inside the `<Product>` block of `M365Apps/Configurations/m365apps-base.xml`. Replace-not-supplement (see note below).           | The seven-app **modern default** baked literally into the source XML is preserved unchanged. *The "line stripped" semantic does NOT apply here* — the source XML carries a real default, not a placeholder. |
 
@@ -165,6 +165,23 @@ even on a freshly forked toolkit you build with no flags.
 > If you want default-plus-one, write out every entry you want.
 > Unknown IDs fail the build before staging starts (ODT silently
 > ignores invalid IDs).
+
+> ℹ️ **What `CompanyName` does on a device.** Setup records the value
+> as the registered organization: `RegCompany`, in Click-to-Run's own
+> registry under
+> `HKLM\SOFTWARE\Microsoft\Office\ClickToRun\REGISTRY\MACHINE\Software\Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Products\<product>\InstallProperties`.
+> Office copies it to each user's
+> `HKCU\Software\Microsoft\Office\Common\UserInfo\Company`, and Word
+> fills it in as the *Company* property of every new document
+> (File → Info → Properties). That property travels with the files
+> users send outside the organization, so use the organization's proper
+> name. To check a device, run
+> `reg query HKCU\Software\Microsoft\Office\Common\UserInfo /v Company`
+> as the user. Microsoft does not document any of this; it was observed
+> on a test device (version 16.0.20527, Monthly Enterprise Channel).
+> Not checked yet: Excel and PowerPoint, and whether a user who already
+> has a `UserInfo\Company` value from earlier Office use gets the new
+> one.
 
 ### Examples
 

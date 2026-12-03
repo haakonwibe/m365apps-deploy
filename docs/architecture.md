@@ -235,17 +235,42 @@ importable on its own, keeps the Pester suite able to import one module
 without dragging in the rest, and keeps staging a flat wildcard copy.
 
 Where it costs a little duplication we pay it deliberately and say so at the
-site — `ODTLogging.psm1` keeps its own copy of the exit-code mapping, and
-`ODTInvoke.psm1` keeps its own Registry64 accessor rather than reaching into
-`ODTOfficeState.psm1`.
+site — `ODTLogging.psm1` keeps its own copy of the exit-code mapping (a
+test pins it to the table in `ODTInvoke.psm1`), and `ODTInvoke.psm1` keeps
+its own Registry64 accessor rather than reaching into `ODTOfficeState.psm1`.
 
 The same invariant is why `Invoke-ODTSetup` takes a `-ProgressCallback`
 scriptblock instead of importing `ODTLogging` and writing lines itself: a
 scriptblock executes in the session state it was *defined* in, so a callback
 authored in `Install-M365Apps.ps1` resolves `Write-ODTLog` and the caller's
-log target with no coupling at all. Corollary: the callback must be authored
-in the caller. One built with `[scriptblock]::Create()` inside the module
-would run in module scope, where `Write-ODTLog` is invisible.
+log target with no coupling at all. Every install and uninstall script
+passes one, because progress lines and retry notices both arrive through
+it; a call without it would retry silently. Corollary: the callback must be
+authored in the caller. One built with `[scriptblock]::Create()` inside the
+module would run in module scope, where `Write-ODTLog` is invisible.
+
+### The bootstrap block is copied on purpose
+
+Every `Install-*` / `Uninstall-*` script opens with the same
+`#region Bootstrap` block: locate `Common\`, import the modules named in the
+script's own `$RequiredModules`, and if any import fails, append one CMTrace
+line to the script's log (or `%TEMP%`) and `exit 60008`. Without it a
+missing or damaged module killed the script with PowerShell's exit code 1
+and no log at all.
+
+The block cannot live in a module, because it has to work when the modules
+do not load, so it is copied into all eight scripts. It uses built-in
+cmdlets only. `Tests\Pester\BootstrapFallback.Tests.ps1` makes the copies
+safe: it fails if they differ by a byte, if any script imports `Common\`
+outside the block, or if the block calls anything but a short list of
+built-ins, and it runs every script for real under Windows PowerShell 5.1
+with `Common\` missing and with one module broken.
+
+60008 is deliberately outside the Windows Installer (16xx) and Click-to-Run
+(17xxx) ranges, so it can never be mistaken for one of theirs;
+PSAppDeployToolkit uses the same code for the same situation. The
+generated `*-IntuneConfig.md` lists it as **Failed** so the Win32 app
+reports it explicitly.
 
 ### 8. In-flight install progress sampling
 
@@ -370,9 +395,11 @@ consistent because both use the `Registry64` view.
 
 IME captures the install command's exit code and matches it against
 the Win32 app's "Return codes" table. The toolkit uses ODT-standard
-codes — `0`, `3010`, `1641` = success; `1618` = retry; `1603` = failed;
-`17002` = ODT-reported failure (including the silent-failure
-post-check). Mapping `17002` to **Failed** in the Win32 app config
+codes — `0`, `3010`, `1641` = success; `1618` and `17003` = retry;
+`1603` = failed; `17002` = ODT-reported failure (including the
+silent-failure post-check). Mapping `17003` to **Retry** hands a
+still-busy install lock back to Intune once the script's own retries
+are spent. Mapping `17002` to **Failed** in the Win32 app config
 is required: without it, IME treats a toolkit silent-failure exit as
 success, the failing detection verdict surfaces alone, and the
 install-side error stays hidden from operator reports.
@@ -651,13 +678,17 @@ and stay gitignored. Everything else is committed text.
 For every `Install-*.ps1`:
 
 ```
-1.  Import Common/ modules
+1.  Bootstrap: import Common/     ($RequiredModules; on failure one CMTrace
+                                   line and exit 60008 - see "The bootstrap
+                                   block is copied on purpose")
 2.  Start-ODTLogSession
 2b. Log payload staging time      (CreationTimeUtc of $PSScriptRoot - how long
                                    IME held the content before running us)
 3.  Invoke-ODTPrerequisiteChecks  (Elevation, PendingReboot, DiskSpace -
-                                   see "Concurrency is delegated to ODT"
-                                   below; there is no NoRunningSetup check)
+                                   PendingReboot only warns, see "A pending
+                                   reboot is reported, not enforced"; there
+                                   is no NoRunningSetup check, see
+                                   "Concurrency is delegated to ODT")
 4.  Product-specific validation
     - M365 Apps: none (no dependency)
     - Visio/Project: require O365ProPlusRetail installed + matching channel/arch
@@ -669,7 +700,9 @@ For every `Install-*.ps1`:
 6.  Resolve-ODTConfigurationPath  (local | URL | bundled default)
 7.  Invoke-ODTSetup               (setup.exe /configure, sampling progress
                                    every -ProgressIntervalSeconds, capture
-                                   exit code)
+                                   exit code; rerun after 60s / 120s on
+                                   1618 or 17003 - see "Concurrency is
+                                   delegated to ODT" below)
 7b. Log C2R phase summary         (derived from the samples just taken)
 8.  Post-install verification     (Test-ProductInstalled — registry check
                                    via Registry64 helpers, catches silent
@@ -701,10 +734,22 @@ setup.exe / Click-to-Run processes before launching the install. ODT
 and the underlying Windows Installer already use a global mutex to
 serialise concurrent operations — if another install is truly in
 flight, setup.exe returns `1618` ("Another installation is already in
-progress") or a related code (0-1018, 17003-2031, 2035-0, etc.), and
-the wrapper's `Get-ODTExitCodeResult` translates that directly into a
-`Failed (another install in progress)` result line. Intune sees the
-non-zero exit and retries on its own schedule.
+progress") or `17003` ("another Click-to-Run scenario is running"; the
+UI shows related codes such as 0-1018, 17003-2031, 2035-0).
+
+Both codes mean nothing was changed, so `Invoke-ODTSetup` acts on them
+*after the fact*: it reruns setup.exe after 60 seconds and again after
+120 seconds, logging what Click-to-Run was doing each time. That keeps
+a sibling Visio / Project install, or Office updating itself during
+ESP, inside one Intune attempt instead of costing Intune's own retry
+interval. If the third run still hits the lock, the exit code goes back
+to Intune, which retries on its own schedule when the code is mapped to
+**Retry**. Which codes are retried is one column of the exit-code table
+in `ODTInvoke.psm1`, so the decision cannot drift from the messages.
+
+A timed-out run is never retried, so the retries cannot push a run past
+Intune's install time limit; the parameter ranges cap the total wait at
+14 minutes.
 
 The toolkit deliberately does **not** include a `Test-NoRunningSetup`
 check that scans for `setup.exe` / `OfficeClickToRun.exe` in the
@@ -720,7 +765,27 @@ process list. Reasons:
   handling concurrency: [Microsoft 365 Apps deployment exit codes](https://learn.microsoft.com/microsoft-365-apps/deploy/overview-deploying-languages-microsoft-365-apps).
 
 Principle: don't replicate checks that the underlying tool already
-does better. Trust ODT's concurrency handling.
+does better. Trust ODT's concurrency handling, and react to the exit
+code it returns.
+
+### A pending reboot is reported, not enforced
+
+`Test-PendingReboot` still reads the CBS `RebootPending` and Windows
+Update `RebootRequired` keys, but `Invoke-ODTPrerequisiteChecks` logs a
+hit as `WARN` (severity 2) and does not block. Office's installer has no
+documented need for a reboot-clean machine, while Windows servicing can
+leave those keys set for the whole of ESP, because the device reboots
+only when ESP finishes. Blocking on them turned a pending Windows reboot
+into a failed Office install. As a warning it still explains a later
+failure if one follows.
+
+The blocking policy is one list in `ODTPrerequisites.psm1`
+(`$script:AdvisoryChecks`). The checks report what they found, and the
+aggregator gives each result a `Status` (`PASS` / `WARN` / `FAIL`) and
+the `Severity` to log it at, so every script logs prerequisites the
+same way. There is deliberately no switch to make a pending reboot
+blocking again: no script exposed one, and nothing in the install
+depends on it.
 
 ## Uninstall-flow sequence
 
@@ -820,9 +885,11 @@ Office.
 | 0      | Success                                                          | Mark as installed           |
 | 3010   | Success; reboot required                                         | Mark as installed + reboot  |
 | 1641   | Success; reboot initiated                                        | Mark as installed           |
-| 1618   | Another install in progress — retryable                          | Retry                       |
+| 1618   | Another install in progress — retried twice in-script first      | Retry                       |
+| 17003  | Another Click-to-Run operation running — retried twice in-script | Retry                       |
 | 1603   | Fatal install failure (generic) — we map unexpected errors here  | Mark as failed              |
 | 17002  | ODT reported a failure, including silent-failure post-checks     | Mark as failed              |
+| 60008  | Toolkit-defined: `Common\` could not be loaded                   | Mark as failed              |
 | others | Forwarded from ODT as-is                                         | Interpreted by Intune       |
 
 ## Running the tests

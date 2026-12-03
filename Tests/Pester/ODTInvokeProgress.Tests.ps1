@@ -126,7 +126,8 @@ InModuleScope ODTInvoke {
             return $fake
         }
 
-        # Neutralise every real sampler so loop tests never touch the machine.
+        # Neutralise every real sampler so loop tests never touch the machine,
+        # and the retry wait so a retryable exit code never really sleeps.
         function Disable-RealSamplers {
             Mock Get-ODTC2RScenarioSnapshot {
                 [pscustomobject]@{ Scenario = 'INSTALL'; Active = 'STREAM'; Completed = 5; Total = 20; Version = '16.0.0.0' }
@@ -134,6 +135,15 @@ InModuleScope ODTInvoke {
             Mock Get-ODTNetworkRxSnapshot  { 1000000.0 }
             Mock Get-ODTDiskFreeSnapshot   { 50000000000.0 }
             Mock Get-ODTProcessSnapshot    { ,@() }
+            Mock Wait-ODTRetryDelay        { }
+        }
+
+        # Start-Process hands out these fakes in order, one per setup.exe run.
+        function Set-FakeProcessSequence {
+            param([int[]] $ExitCodes)
+            $script:FakeQueue = New-Object System.Collections.Queue
+            foreach ($code in $ExitCodes) { $script:FakeQueue.Enqueue((New-FakeProcess -ExitCode $code)) }
+            Mock Start-Process { $script:FakeQueue.Dequeue() }
         }
     }
 
@@ -506,7 +516,7 @@ InModuleScope ODTInvoke {
 
         It 'exposes the new diagnostic fields' {
             $result = Invoke-ODTSetup -SetupExePath 'setup.exe' -ConfigurationPath 'c.xml' -ProgressIntervalSeconds 0
-            foreach ($name in 'TimedOut','StartedUtc','EndedUtc','SampleCount','Samples','PhaseSummary','DisabledSamplers') {
+            foreach ($name in 'TimedOut','StartedUtc','EndedUtc','AttemptCount','Attempts','SampleCount','Samples','PhaseSummary','DisabledSamplers') {
                 $result.PSObject.Properties.Name | Should -Contain $name
             }
         }
@@ -523,7 +533,7 @@ InModuleScope ODTInvoke {
 
         It 'keeps every new parameter optional, so the existing call sites are unaffected' {
             $params = (Get-Command Invoke-ODTSetup).Parameters
-            foreach ($name in 'TimeoutMinutes','ProgressIntervalSeconds','ProgressCallback','SamplerBudgetMilliseconds','MaxRetainedSamples') {
+            foreach ($name in 'TimeoutMinutes','ProgressIntervalSeconds','ProgressCallback','SamplerBudgetMilliseconds','MaxRetainedSamples','MaxAttempts','RetryDelaySeconds') {
                 $attr = $params[$name].Attributes | Where-Object { $_ -is [System.Management.Automation.ParameterAttribute] }
                 @($attr).Mandatory | Should -Not -Contain $true -Because "$name must be optional"
             }
@@ -682,6 +692,17 @@ InModuleScope ODTInvoke {
                 ForEach-Object { $_.MinRange | Should -Be 1 }
         }
 
+        It 'never retries a timed-out run, so retries cannot outgrow the Intune install limit' {
+            $script:Fake = New-FakeProcess -NeverExits
+            Mock Start-Process { $script:Fake }
+            $result = Invoke-ODTSetup -SetupExePath 's.exe' -ConfigurationPath 'c.xml' `
+                                      -TimeoutMinutes 1 -ProgressIntervalSeconds 0
+            $result.TimedOut     | Should -BeTrue
+            $result.AttemptCount | Should -Be 1
+            Should -Invoke Start-Process -Times 1 -Exactly
+            Should -Invoke Wait-ODTRetryDelay -Times 0 -Exactly
+        }
+
         It 'times out from inside the sampling loop and keeps the samples taken so far' -Tag 'Slow' {
             # The parameter floor is 1 minute, so this costs a real minute.
             $script:Fake = New-FakeProcess -NeverExits -SleepPerWaitMs 0
@@ -691,6 +712,136 @@ InModuleScope ODTInvoke {
             $result.TimedOut       | Should -BeTrue
             $result.ExitCode       | Should -Be -1
             $script:Fake.KillCalls | Should -Be 1
+        }
+    }
+
+    Describe 'Invoke-ODTSetup retry' {
+        # 1618 and 17003 mean another install held the lock and nothing was
+        # changed, so setup.exe is run again after a doubling wait. Everything
+        # else, and every timeout, is final on the first attempt.
+
+        BeforeEach {
+            Disable-RealSamplers
+            $script:Captured = New-Object System.Collections.Generic.List[pscustomobject]
+            $script:Capture  = { param($line, $severity) $script:Captured.Add([pscustomobject]@{ Line = $line; Severity = $severity }) }
+        }
+
+        It 'retries 17003 and reports success from the attempt that worked' {
+            Set-FakeProcessSequence -ExitCodes 17003, 0
+            $result = Invoke-ODTSetup -SetupExePath 's.exe' -ConfigurationPath 'c.xml' `
+                                      -ProgressIntervalSeconds 0 -ProgressCallback $script:Capture
+
+            $result.Success      | Should -BeTrue
+            $result.ExitCode     | Should -Be 0
+            $result.AttemptCount | Should -Be 2
+            (@($result.Attempts).ExitCode -join ',') | Should -Be '17003,0'
+            Should -Invoke Start-Process -Times 2 -Exactly
+            Should -Invoke Wait-ODTRetryDelay -Times 1 -Exactly -ParameterFilter { $Seconds -eq 60 }
+        }
+
+        It 'retries 1618 the same way' {
+            Set-FakeProcessSequence -ExitCodes 1618, 0
+            $result = Invoke-ODTSetup -SetupExePath 's.exe' -ConfigurationPath 'c.xml' -ProgressIntervalSeconds 0
+            $result.Success      | Should -BeTrue
+            $result.AttemptCount | Should -Be 2
+        }
+
+        It 'doubles the wait between attempts' {
+            Set-FakeProcessSequence -ExitCodes 17003, 17003, 0
+            $result = Invoke-ODTSetup -SetupExePath 's.exe' -ConfigurationPath 'c.xml' -ProgressIntervalSeconds 0
+            $result.AttemptCount | Should -Be 3
+            Should -Invoke Wait-ODTRetryDelay -Times 1 -Exactly -ParameterFilter { $Seconds -eq 60 }
+            Should -Invoke Wait-ODTRetryDelay -Times 1 -Exactly -ParameterFilter { $Seconds -eq 120 }
+        }
+
+        It 'gives up after MaxAttempts and returns the last exit code as a failure' {
+            Set-FakeProcessSequence -ExitCodes 17003, 17003, 17003
+            $result = Invoke-ODTSetup -SetupExePath 's.exe' -ConfigurationPath 'c.xml' `
+                                      -ProgressIntervalSeconds 0 -ProgressCallback $script:Capture
+
+            $result.Success      | Should -BeFalse
+            $result.ExitCode     | Should -Be 17003
+            $result.AttemptCount | Should -Be 3
+            Should -Invoke Wait-ODTRetryDelay -Times 2 -Exactly
+
+            $giveUp = @($script:Captured | Where-Object { $_.Line -match 'giving up' })
+            $giveUp.Count       | Should -Be 1
+            $giveUp[0].Line     | Should -Match 'exited 17003 on all 3 attempts'
+            $giveUp[0].Severity | Should -Be 2
+        }
+
+        It 'does not retry <ExitCode>' -ForEach @(
+            @{ ExitCode = 1603 }, @{ ExitCode = 17002 }, @{ ExitCode = 17004 }, @{ ExitCode = 424242 }
+        ) {
+            Set-FakeProcessSequence -ExitCodes $ExitCode
+            $result = Invoke-ODTSetup -SetupExePath 's.exe' -ConfigurationPath 'c.xml' -ProgressIntervalSeconds 0
+            $result.ExitCode     | Should -Be $ExitCode
+            $result.AttemptCount | Should -Be 1
+            Should -Invoke Wait-ODTRetryDelay -Times 0 -Exactly
+        }
+
+        It 'does not retry at all when MaxAttempts is 1, and does not claim to have given up' {
+            Set-FakeProcessSequence -ExitCodes 17003
+            $result = Invoke-ODTSetup -SetupExePath 's.exe' -ConfigurationPath 'c.xml' `
+                                      -ProgressIntervalSeconds 0 -MaxAttempts 1 -ProgressCallback $script:Capture
+            $result.AttemptCount   | Should -Be 1
+            $result.ExitCode       | Should -Be 17003
+            $script:Captured.Count | Should -Be 0
+            Should -Invoke Wait-ODTRetryDelay -Times 0 -Exactly
+        }
+
+        It 'logs each retry at severity 2, naming the code, the wait and what Click-to-Run was doing' {
+            Mock Get-ODTC2RScenarioSnapshot {
+                [pscustomobject]@{ Scenario = 'UPDATE'; Active = 'STREAM'; Completed = 3; Total = 9; Version = '16.0.0.0' }
+            }
+            Set-FakeProcessSequence -ExitCodes 17003, 0
+            Invoke-ODTSetup -SetupExePath 's.exe' -ConfigurationPath 'c.xml' `
+                            -ProgressIntervalSeconds 0 -ProgressCallback $script:Capture | Out-Null
+
+            $retry = @($script:Captured | Where-Object { $_.Line -match '^setup\.exe attempt ' })
+            $retry.Count       | Should -Be 1
+            $retry[0].Severity | Should -Be 2
+            $retry[0].Line     | Should -Match 'attempt 1/3 exited 17003'
+            $retry[0].Line     | Should -Match 'ERROR_ANOTHER_RUNNING_SCENARIO'
+            $retry[0].Line     | Should -Match 'scenario=UPDATE active=STREAM'
+            $retry[0].Line     | Should -Match 'Retrying in 60s\.$'
+
+            $done = @($script:Captured | Where-Object { $_.Line -match 'succeeded on attempt' })
+            $done[0].Line     | Should -Be 'setup.exe succeeded on attempt 2/3.'
+            $done[0].Severity | Should -Be 1
+        }
+
+        It 'still retries when reading the Click-to-Run state throws' {
+            Mock Get-ODTC2RScenarioSnapshot { throw 'registry unavailable' }
+            Set-FakeProcessSequence -ExitCodes 17003, 0
+            $result = Invoke-ODTSetup -SetupExePath 's.exe' -ConfigurationPath 'c.xml' `
+                                      -ProgressIntervalSeconds 0 -ProgressCallback $script:Capture
+            $result.Success | Should -BeTrue
+            ($script:Captured | Where-Object { $_.Line -match '^setup\.exe attempt ' }).Line |
+                Should -Match 'Click-to-Run now: unavailable \(registry unavailable\)'
+        }
+
+        It 'reports the run from the first attempt, so C2R timings cover every attempt' {
+            Set-FakeProcessSequence -ExitCodes 17003, 0
+            $result = Invoke-ODTSetup -SetupExePath 's.exe' -ConfigurationPath 'c.xml' -ProgressIntervalSeconds 0
+            $result.StartedUtc | Should -Be @($result.Attempts)[0].StartedUtc
+            $result.StartedUtc | Should -BeLessOrEqual @($result.Attempts)[1].StartedUtc
+        }
+
+        It 'emits nothing besides the result object when it retries' {
+            Set-FakeProcessSequence -ExitCodes 17003, 17003, 0
+            $output = @(Invoke-ODTSetup -SetupExePath 's.exe' -ConfigurationPath 'c.xml' -ProgressIntervalSeconds 0)
+            $output.Count | Should -Be 1
+        }
+
+        It 'caps the total retry wait at 14 minutes, far inside the 60-minute Intune default' {
+            $params = (Get-Command Invoke-ODTSetup).Parameters
+            $maxAttempts = ($params['MaxAttempts'].Attributes | Where-Object { $_ -is [System.Management.Automation.ValidateRangeAttribute] }).MaxRange
+            $maxDelay    = ($params['RetryDelaySeconds'].Attributes | Where-Object { $_ -is [System.Management.Automation.ValidateRangeAttribute] }).MaxRange
+
+            # Waits are delay * (1 + 2 + ... + 2^(attempts-2)) = delay * (2^(attempts-1) - 1).
+            $worstWaitSeconds = $maxDelay * ([math]::Pow(2, $maxAttempts - 1) - 1)
+            $worstWaitSeconds | Should -BeLessOrEqual (14 * 60)
         }
     }
 }

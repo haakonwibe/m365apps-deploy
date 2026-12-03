@@ -5,6 +5,75 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.11] - 2026-12-03
+
+### Fixed
+
+- **Exit code 17003 was described as a network problem.** The toolkit
+  logged it as "queued but could not run. Check network to Office CDN".
+  Microsoft documents it as `ERROR_ANOTHER_RUNNING_SCENARIO`: another
+  Click-to-Run operation is already running, typically a sibling Visio /
+  Project install or Office updating itself. 17000, 17001 and 17004 were
+  also mis-described, and now follow the
+  [Office CSP status codes](https://learn.microsoft.com/windows/client-management/mdm/office-csp#status-code);
+  17005, 17006, 17007 and 17100 are new. Content missing from the CDN is
+  17004.
+- **`CompanyName` was documented as setting Office's Account pane.** It
+  does not. Office copies it to each user's
+  `HKCU\Software\Microsoft\Office\Common\UserInfo\Company`, and Word
+  fills it in as the *Company* property of new documents, so it travels
+  with files users share. `docs/customization.md` now says so and how to
+  check a device.
+
+### Added
+
+- **Retry when another install holds the lock.** When setup.exe exits
+  1618 or 17003, nothing was changed, so `Invoke-ODTSetup` runs it again
+  after 60 seconds and again after 120 seconds. Each retry is a
+  severity-2 log line naming the exit code and what Click-to-Run was
+  doing at the time (`scenario=UPDATE` = Office updating itself,
+  `scenario=INSTALL` = a sibling install). A timed-out run is never
+  retried. If the third run still fails, the code goes back to Intune;
+  the generated `*-IntuneConfig.md` now lists `17003` as **Retry** so
+  Intune takes over from there. Every setup.exe call gets this,
+  including the consumer-Office removal pass and the uninstall scripts.
+- **A log line, and exit 60008, when the toolkit cannot load.** A
+  missing or damaged `Common\` module used to kill a script with
+  PowerShell's exit code 1 and no log at all. Every install and uninstall
+  script now loads `Common\` through an identical bootstrap block that,
+  on failure, appends one CMTrace line to its usual log (or `%TEMP%`)
+  naming the module, the error, the modules present and the PowerShell
+  language mode, then exits `60008`. The code sits outside the Windows
+  Installer and Click-to-Run ranges; the generated `*-IntuneConfig.md`
+  lists it as Failed. A new test keeps the eight copies identical and
+  runs each script for real under Windows PowerShell 5.1 with `Common\`
+  missing and with one module broken. See "No log at all" in
+  `docs/troubleshooting.md`.
+- **Progress lines in every product log.** Only `Install-M365Apps.ps1`
+  passed a log callback to `Invoke-ODTSetup`, so the Visio, Project,
+  language-pack and uninstall logs had no progress lines. All nine call
+  sites now pass one, and a test keeps it that way.
+
+### Changed
+
+- **A pending reboot no longer blocks an install or uninstall.** It is
+  logged as `Prerequisite PendingReboot: WARN` at severity 2 and the run
+  continues. Office's installer has no documented need for a reboot-clean
+  machine, and Windows servicing can keep the reboot indicators set for the whole
+  of ESP, so the check was failing Office installs over a Windows reboot.
+  Elevation and disk space still block. Prerequisite results now carry a
+  `Status` (`PASS` / `WARN` / `FAIL`) and `Severity`, so every script logs
+  them identically, and the aggregate result gains `Warnings`.
+- **One exit-code table.** The log message, the success decision and the
+  retry decision for each code now come from a single table in
+  `ODTInvoke.psm1`. `Get-ODTExitCodeResult` gains a `Retryable` field,
+  and a test pins the log footer's copy of the short descriptions to the
+  table.
+- **`Invoke-ODTSetup` result.** `DurationSeconds` and `StartedUtc` now
+  span the whole run, retry waits included, because that is what counts
+  against ESP and Intune time limits. `AttemptCount` and `Attempts` show
+  what was retried. The sampling fields describe the final attempt.
+
 ## [1.0.10] - 2026-09-11
 
 ### Fixed

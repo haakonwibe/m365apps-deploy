@@ -129,16 +129,60 @@ filter by severity or component rather than reading top-to-bottom.
 | 0    | Success                                                                                              |
 | 1602 | User cancelled (not possible with `Display Level="None"`; if you see this, something set the level) |
 | 1603 | Generic install failure — inspect ODT logs                                                           |
-| 1618 | Another install is already in progress — Intune will retry                                           |
+| 1618 | Another install is already in progress — the script retries twice, then Intune retries               |
 | 1641 | Success, reboot initiated                                                                            |
 | 3010 | Success, reboot required                                                                             |
-| 17000| ODT failed to start (very rare, indicates setup.exe corruption)                                      |
-| 17001| ODT rejected the configuration XML as invalid                                                        |
+| 17000| The Click-to-Run client failed to start                                                              |
+| 17001| Click-to-Run could not queue the install scenario                                                    |
 | 17002| ODT reported a failure during install/uninstall — see ODT logs                                       |
-| 17003| ODT queued but could not run (usually network to Office CDN)                                         |
+| 17003| Another Click-to-Run operation is running — the script retries twice, then Intune retries            |
+| 17004| Product or language not available on the Office CDN, or a failed signature check                     |
+| 60008| Toolkit-defined: the script could not load its `Common\` modules — see the next section              |
+
+The 17xxx meanings follow Microsoft's
+[Office CSP status codes](https://learn.microsoft.com/windows/client-management/mdm/office-csp#status-code).
+Versions up to 1.0.10 described 17003 as a CDN reachability problem; it
+is not. Microsoft lists content missing from the CDN under 17004.
 
 The Install / Uninstall scripts translate these into human-readable
 messages before writing them to the product log.
+
+## No log at all, or exit 60008 "Toolkit failed to load"
+
+Every script loads its shared modules from `Common\` before it can write
+a normal log. If that fails, the script appends **one** severity-3 line
+to its usual log and exits **60008**:
+
+```
+Toolkit failed to load; exiting 60008. Could not import 'ODTInvoke' from 'C:\...\Common': <error> | Modules present there: ODTLogging.psm1, ... | PowerShell 5.1.26100.1, FullLanguage language mode.
+```
+
+If the log folder cannot be written either, the line goes to the same
+file name under `%TEMP%` instead (for SYSTEM: `C:\Windows\Temp`).
+
+Read the line left to right:
+
+- **Which module, and the error.** A parse error names a damaged file; a
+  "not found" error with `Modules present there: <none>` means
+  `Common\` never arrived.
+- **`Modules present there`.** A short list means the package is
+  incomplete: rebuild it and check that `Build\Staging\<Product>\Common\`
+  holds every `.psm1` before running IntuneWinAppUtil. A complete list
+  with a load error points at something on the device, typically
+  antivirus quarantining or locking one file; check its detection
+  history for the path shown. Microsoft recommends excluding
+  `C:\Windows\IMECache` from antimalware scanning for exactly this
+  reason ([Troubleshoot Win32 app issues](https://learn.microsoft.com/intune/app-management/deployment/troubleshoot-win32#troubleshooting-app-issues-by-using-logs)).
+- **Language mode.** Anything other than `FullLanguage` means WDAC or
+  AppLocker is constraining PowerShell, which the toolkit does not
+  support. Allow the package's scripts, or sign them.
+
+If Intune reports a failure and there is **no line at all**, neither in
+the product log nor under `%TEMP%`, the script never reached its first
+statement. Look at `C:\ProgramData\Microsoft\IntuneManagementExtension\Logs\AppWorkload.log`
+for the install command line and the process exit code: usually an
+install command that points at the wrong script name, or a payload that
+IME failed to extract.
 
 ## "setup.exe returned 0 but the product is not installed"
 
@@ -357,19 +401,33 @@ Fix:
   range is 1-240 minutes; 1 exists so the timeout path can be exercised in a
   lab without a five-minute wait.
 
-## "Another installation is already in progress" (exit 1618, or 0-1018 / 17003-2031 / 2035-0)
+## "Another installation is already in progress" (exit 1618 / 17003, or 0-1018 / 17003-2031 / 2035-0)
 
-**What it means**: another ODT or Windows Installer operation on the
-device is holding the global install mutex. The toolkit does **not**
-pre-check for this — ODT's own concurrency handling is authoritative,
-and a wrapper-side pre-check was false-positive-prone
-(`OfficeClickToRun.exe` is the C2R background service, not an install
-in progress). When another install truly is in flight, setup.exe
-returns 1618 (or one of the related codes above) and the wrapper log
-reports:
+**What it means**: another ODT, Click-to-Run or Windows Installer
+operation on the device holds the install lock. setup.exe returns 1618
+(Windows Installer busy) or 17003 (another Click-to-Run operation
+running). The toolkit does **not** pre-check for this — ODT's own
+concurrency handling is authoritative, and a wrapper-side pre-check was
+false-positive-prone (`OfficeClickToRun.exe` is the C2R background
+service, not an install in progress).
+
+Nothing was changed when setup.exe returns either code, so the script
+runs it again: after 60 seconds, then after another 120 seconds. Each
+retry is a severity-2 line that names what Click-to-Run was doing at
+the time:
 
 ```
-Result         : Failed (another install in progress).
+setup.exe attempt 1/3 exited 17003 after 4s: Another Click-to-Run operation is already running, ... Click-to-Run now: scenario=UPDATE active=STREAM done=3/9. Retrying in 60s.
+```
+
+`scenario=UPDATE` while you are installing points at Office updating
+itself (common on an OEM image during ESP); `scenario=INSTALL` points
+at a sibling Visio / Project / language-pack install. If all three
+attempts fail, the log says `giving up` and the script exits with the
+code, which reports as:
+
+```
+Result         : Failed (another Click-to-Run operation in progress).
 ```
 
 ### Likely causes
@@ -386,9 +444,11 @@ Result         : Failed (another install in progress).
 
 ### Resolution
 
-- The scripts do **not** retry 1618 themselves. Intune will retry the
-  Win32 app on its own schedule. That is usually the correct outcome.
-- If 1618 keeps firing on every retry: kill any long-running non-Intune
+- The scripts retry 1618 and 17003 twice over about three minutes. If
+  the other operation outlasts that, the code goes back to Intune: map
+  both to **Retry** in the Win32 app's return codes (the generated
+  `*-IntuneConfig.md` lists them) and Intune retries on its own schedule.
+- If the code keeps firing on every retry: kill any long-running non-Intune
   installers on the device, let Windows Update finish, or look for a
   stuck `setup.exe` / `msiexec.exe` in Task Manager and terminate it.
 - Do not add a pre-flight "is another install running?" check to the

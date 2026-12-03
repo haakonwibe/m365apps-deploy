@@ -371,9 +371,9 @@ function Stop-ODTLogSession {
     # a $summary like 'Install succeeded.' and only update it on the happy
     # path - if an exception throws before the update, $summary stays stale
     # and the old footer was reporting "Install succeeded" for a 1603 exit.
-    # See Get-ODTExitCodeResult (ODTInvoke.psm1) for the canonical public
-    # mapping; the switch below is kept local so ODTLogging has no
-    # cross-module dependency.
+    # The exit-code table in ODTInvoke.psm1 is the canonical mapping; the
+    # switch below is a copy kept local so ODTLogging has no cross-module
+    # dependency. ODTLogging.Tests.ps1 fails if the two disagree.
     $resultDescription = switch ($ExitCode) {
         0     { 'Success.' }
         3010  { 'Success, reboot required.' }
@@ -381,6 +381,8 @@ function Stop-ODTLogSession {
         1603  { 'Failed (generic install failure).' }
         1618  { 'Failed (another install in progress).' }
         17002 { 'Failed (ODT reported failure).' }
+        17003 { 'Failed (another Click-to-Run operation in progress).' }
+        60008 { 'Failed (toolkit could not load).' }
         default { "Failed (exit code $ExitCode)." }
     }
     $severity = if ($ExitCode -in 0, 3010, 1641) { 1 } else { 3 }
